@@ -20,6 +20,7 @@ public:
 	// Sets default values for this component's properties
 	UAOInputBufferComponent(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
+	// 保存新按下或松开的动作意图；重复长按或松开其他键不得覆盖有效的新输入，供动作开窗时消费。
 	UFUNCTION(BlueprintCallable, Category = "Input Buffer")
 	void SetBufferedInput(const FGameplayTag& InputTag, EInputType InputType);
 	

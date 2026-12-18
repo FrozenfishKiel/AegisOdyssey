@@ -18,8 +18,11 @@ class AEGISODYSSEY_API UAOWeaponDefinition : public UAOEquipmentDefinition
 {
 	GENERATED_BODY()
 public:
+	// 从定义创建库存物品时选择武器实例。自定义实例照常生效，默认实例能提供攻击能力和武器观测使用的判定段。
+	virtual TSubclassOf<UAOInventoryItemInstance> GetPreferredInstanceType() const override;
 	const virtual UAOAnimStateData* GetWeaponAnimStateData() const {return WeaponAnimStateData;}
-	float GetAIAttackRange() const { return AIAttackRange; }
+	// 读取普攻实测有效的胶囊表面间距，零向量表示交给武器扫掠段估算。
+	FVector2D GetLightAttackSpacing() const { return LightAttackSpacing; }
 	float GetWeaponAttack() const { return WeaponAttack; }
 	float GetWeaponCritChance() const { return WeaponCritChance; }
 	float GetWeaponCritDamage() const { return WeaponCritDamage; }
@@ -27,9 +30,10 @@ public:
 	const FGameplayTagContainer& GetDamageTypeTags() const { return DamageTypeTags; }
 	const UAOAttackEffectProfile* GetDefaultAttackEffectProfile() const { return DefaultAttackEffectProfile; }
 protected:
-	// 仅供 AI 决策使用的攻击距离，不参与现有普攻/技能功能链。
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "AI")
-	float AIAttackRange = 100.0f;
+	// 普攻起手时双方胶囊表面之间的有效间距，X 是下限，Y 是上限，单位厘米。
+	// 以武器动画和实际扫掠校准。追击、普攻瞄准辅助共同读取，零向量使用判定插槽的长度估算。
+	UPROPERTY(EditDefaultsOnly, Category = "Combat|Melee", meta = (ClampMin = "0.0"))
+	FVector2D LightAttackSpacing = FVector2D::ZeroVector;
 
 	// 武器在战斗系统中的统一身份标签。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Combat")

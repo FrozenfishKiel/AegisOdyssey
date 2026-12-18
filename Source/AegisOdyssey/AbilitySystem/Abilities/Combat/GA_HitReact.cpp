@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "GA_HitReact.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
@@ -10,14 +11,13 @@
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "AegisOdyssey/Character/AOCharacterCombatManagerComponent.h"
 #include "Animation/AnimMontage.h"
-#include "GameFramework/Controller.h"
-#include "GameFramework/CharacterMovementComponent.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GA_HitReact)
 
 UGA_HitReact::UGA_HitReact(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat_Reaction));
 	bRetriggerInstancedAbility = true;
 
 	FAbilityTriggerData Trigger;
@@ -41,6 +41,8 @@ bool UGA_HitReact::CanActivateAbility(
 	return ActorInfo != nullptr && ActorInfo->AvatarActor.IsValid();
 }
 
+// 先执行父类及蓝图入口；若蓝图已结束则不再创建任务。优先读载荷动画，否则按状态和方向查动画池。
+// 找不到动画时统一收尾；其余路径先监听允许移动和结束事件，再启动动画任务。
 void UGA_HitReact::ActivateAbility(
 	const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo,
@@ -48,6 +50,10 @@ void UGA_HitReact::ActivateAbility(
 	const FGameplayEventData* TriggerEventData)
 {
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
+	if (!IsActive())
+	{
+		return;
+	}
 
 	Montage = nullptr;
 
@@ -98,6 +104,8 @@ void UGA_HitReact::ActivateAbility(
 	PlayMontageAnimation();
 }
 
+// 拒绝重复结束；GAS 正在锁定时延后完整收尾。先解除任务回调并清理本反应状态，再让父类结束任务。
+// 蒙太奇任务必须收到 TaskOwnerEnded，才会停止自己播放的动画；提前 EndTask 会丢失这项所有权清理。
 void UGA_HitReact::EndAbility(
 	const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo,
@@ -105,9 +113,22 @@ void UGA_HitReact::EndAbility(
 	bool bReplicateEndAbility,
 	bool bWasCancelled)
 {
+	if (!IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+	if (ScopeLockCount > 0)
+	{
+		WaitingToExecute.Add(FPostLockDelegate::CreateUObject(this, &ThisClass::EndAbility,
+			Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled));
+		return;
+	}
 	if (MontageTask != nullptr)
 	{
-		MontageTask->EndTask();
+		MontageTask->OnBlendOut.RemoveAll(this);
+		MontageTask->OnCompleted.RemoveAll(this);
+		MontageTask->OnInterrupted.RemoveAll(this);
+		MontageTask->OnCancelled.RemoveAll(this);
 		MontageTask = nullptr;
 	}
 
@@ -155,9 +176,16 @@ void UGA_HitReact::OnMontageCancelled()
 	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }
 
+// 动画事件只归还本反应的移动锁，其他反应及外部输入限制仍由各自持有者管理。
 void UGA_HitReact::OnAllowMoveEvent(FGameplayEventData Payload)
 {
-	ReleaseMoveLock();
+	if (AAOCharacter* Character = GetLyraCharacterFromActorInfo())
+	{
+		if (UAOCharacterCombatManagerComponent* Combat = Character->FindComponentByClass<UAOCharacterCombatManagerComponent>())
+		{
+			Combat->ReleaseHitReactMoveLock();
+		}
+	}
 }
 
 void UGA_HitReact::OnFinishEvent(FGameplayEventData Payload)
@@ -301,23 +329,4 @@ bool UGA_HitReact::TryResolveHitReactMontage(
 
 	OutMontage = (*Pool)[FMath::RandRange(0, Pool->Num() - 1)];
 	return true;
-}
-
-void UGA_HitReact::ReleaseMoveLock() const
-{
-	if (AAOCharacter* OwnerCharacter = GetLyraCharacterFromActorInfo())
-	{
-		if (AController* Controller = OwnerCharacter->GetController())
-		{
-			Controller->SetIgnoreMoveInput(false);
-		}
-
-		if (UCharacterMovementComponent* MovementComponent = OwnerCharacter->GetCharacterMovement())
-		{
-			if (MovementComponent->MovementMode == MOVE_None)
-			{
-				MovementComponent->SetMovementMode(MOVE_Walking);
-			}
-		}
-	}
 }

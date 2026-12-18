@@ -8,21 +8,24 @@
 #include "Enemies/AI/Decision/AOAIDecisionComponent.h"
 #include "AOPersistentStateTagComponent.h"
 #include "AegisOdyssey/Interaction/AOInteractionSessionComponent.h"
+#include "AegisOdyssey/Interaction/AOInteractionComponent.h"
 #include "AegisOdyssey/Interaction/InteractionStatics.h"
-#include "AegisOdyssey/Interaction/Session/AOContainerInteractionSessionModel.h"
 #include "AegisOdyssey/Equipment/AOWeaponManagerComponent.h"
 #include "AOCharacterMovementComponent.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Core/AOHealthAttributeSet.h"
+#include "AegisOdyssey/AbilitySystem/Attributes/Core/AOSurvivalAttributeSet.h"
 #include "AegisOdyssey/Camera/AOCameraComponent.h"
 #include "AegisOdyssey/Crafting/Components/AOCraftingComponent.h"
 #include "AegisOdyssey/Equipment/AOQuickBarComponent.h"
+#include "AegisOdyssey/Building/AOBuildingPlacementComponent.h"
 #include "AegisOdyssey/Equipment/Formal/AOFormalEquipmentManagerComponent.h"
 #include "AegisOdyssey/Equipment/Formal/AOFormalEquipmentSlotInventoryComponent.h"
 #include "AegisOdyssey/SkillSystem/Components/AOSkillComponent.h"
 #include "AegisOdyssey/SkillSystem/Components/AOSkillSlotInventoryComponent.h"
 #include "AegisOdyssey/StateTree/AOStateTreeComponentBase.h"
 #include "AegisOdyssey/AOLogChannels.h"
-#include "AegisOdyssey/Player/AOPlayerController.h"
+#include "AegisOdyssey/AOStateTags.h"
+#include "GameFramework/Controller.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/GameFrameworkComponentManager.h"
@@ -33,7 +36,9 @@
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOCharacter)
 const FName AAOCharacter::NAME_AOAbilityReady("AOAbilitiesReady");
 
+// 蓝图角色共享同一个移动组件。保留引擎子对象名称，使蓝图中已有的移动设置继续应用。
 AAOCharacter::AAOCharacter(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer.SetDefaultSubobjectClass<UAOCharacterMovementComponent>(ACharacter::CharacterMovementComponentName))
 {
 	PrimaryActorTick.bCanEverTick = false;
 	PrimaryActorTick.bStartWithTickEnabled = false;
@@ -75,6 +80,10 @@ AAOCharacter::AAOCharacter(const FObjectInitializer& ObjectInitializer)
 	AOCameraComponent->SetRelativeLocation(FVector(-300.0f, 0.0f, 75.0f));
 	AOCameraComponent->bUsePawnControlRotation = true;
 
+	// 玩家持有建筑物品时启用本机选址，服务端在同一角色的组件上接收确认请求。
+	CreateDefaultSubobject<UAOBuildingPlacementComponent>(TEXT("BuildingPlacement"));
+	// 交互属于本次出生的角色。换控制器或销毁角色时不能把长按进度交给下一位。
+	CreateDefaultSubobject<UAOInteractionComponent>(TEXT("Interaction"));
 	CharacterQuickBar = CreateDefaultSubobject<UAOQuickBarComponent>(TEXT("CharacterQuickBarComponent"));
 	CharacterBackPackComponent = CreateDefaultSubobject<UAOBackPackComponent>(TEXT("CharacterBackPackComponent"));
 	// 技能组件和 QuickBar / BackPack 一样，作为角色身上的常驻运行时系统存在。
@@ -102,6 +111,8 @@ AAOCharacter::AAOCharacter(const FObjectInitializer& ObjectInitializer)
 	GetCharacterMovement()->bOrientRotationToMovement = true;
 	GetCharacterMovement()->RotationRate = FRotator(0.0f, 720.0f, 0.0f);
 	GetCharacterMovement()->bAllowPhysicsRotationDuringAnimRootMotion = false;
+	// 导航只提供移动方向和力度，让角色按玩家输入的同一路径加速、刹车。直接请求速度会让跑动中的动画读到零加速度。
+	GetCharacterMovement()->GetNavMovementProperties()->bUseAccelerationForPaths = true;
 	GetCharacterMovement()->GetNavAgentPropertiesRef().bCanCrouch = true;
 	GetCharacterMovement()->bCanWalkOffLedgesWhenCrouching = true;
 	GetCharacterMovement()->SetCrouchedHalfHeight(65.0f);
@@ -125,6 +136,42 @@ AAOCharacter::AAOCharacter(const FObjectInitializer& ObjectInitializer)
 UAbilitySystemComponent* AAOCharacter::GetAbilitySystemComponent() const
 {
 	return AOSourceASC ? AOSourceASC : nullptr;
+}
+
+// 优先读取能力持有的走路请求。远程角色再读取玩家同步过来的走路选择。
+bool AAOCharacter::ShouldUseSharedWalkGait() const
+{
+	return (AOSourceASC && AOSourceASC->HasMatchingGameplayTag(AOStateTags::State_Movement_Walk))
+		|| (!IsLocallyControlled() && bPlayerWalkRequested);
+}
+
+// 本地玩家只有主动改变步态才发消息，格挡等临时请求不写入玩家选择。
+// 走路速度使用蓝图配出的方向速度并叠加负重，离开步态时清除独立上限。
+void AAOCharacter::ApplyWalkGaitSpeed(double AuthoredSpeed, bool bWalking)
+{
+	if (IsLocallyControlled() && IsPlayerControlled() && !ShouldUseSharedWalkGait() && bPlayerWalkRequested != bWalking)
+	{
+		bPlayerWalkRequested = bWalking;
+		if (!HasAuthority())
+		{
+			ServerSetPlayerWalkRequested(bWalking);
+		}
+	}
+	if (UAOCharacterMovementComponent* Movement = Cast<UAOCharacterMovementComponent>(GetCharacterMovement()))
+	{
+		const UAOSurvivalAttributeSet* Survival = AOSourceASC ? AOSourceASC->GetSet<UAOSurvivalAttributeSet>() : nullptr;
+		const double CarryMultiplier = Survival ? Survival->GetCarrySpeedMultiplier() : 1.0;
+		Movement->SetWalkGaitSpeed(bWalking ? static_cast<float>(FMath::Max(0.0, AuthoredSpeed * CarryMultiplier)) : -1.0f);
+	}
+}
+
+// 只同步该角色拥有者的步态选择，速度、负重和技能状态仍由服务器计算。
+void AAOCharacter::ServerSetPlayerWalkRequested_Implementation(bool bRequested)
+{
+	if (IsPlayerControlled())
+	{
+		bPlayerWalkRequested = bRequested;
+	}
 }
 
 USceneComponent* AAOCharacter::GetEquipmentAttachTargetByTag(FName Tag) const
@@ -157,72 +204,43 @@ EEquipState AAOCharacter::FindEquipState() const
 
 void AAOCharacter::GatherInteractionOptions(FInteractionOptionBuilder& OptionBuilder)
 {
-	if (!CanOpenInventoryAsContainer())
+	// 查询和执行共用访问条件，避免活敌人的背包占据默认行。
+	if (!CanOpenInventoryForInteractor(Cast<APawn>(OptionBuilder.GetInstigator())))
 	{
 		return;
 	}
 
-	for (const FInteractionOption& InteractionOption : InventoryInteractionOptions)
+	// 只补本次操作的标签，不改原蓝图配置。
+	for (FInteractionOption InteractionOption : InventoryInteractionOptions)
 	{
+		// 测试角色原来只配置了面板。给有效的库存入口补动作名，空配置不能生成可选的空行。
+		if (InteractionOption.InteractionWidgetClass.IsNull()) continue;
+		if (InteractionOption.Text.IsEmpty())
+			InteractionOption.Text = NSLOCTEXT("Interaction", "InspectBackpack", "查看背包");
+		InteractionOption.ActionTag = UInteractionStatics::GetContainerAction(InteractionOption);
 		OptionBuilder.AddInteractionOption(InteractionOption);
 	}
 }
 
 bool AAOCharacter::CanExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData) const
 {
-	if (!HasAuthority() || !CanOpenInventoryAsContainer())
+	// 查看资格包含本角色当前能否作为容器，查询时不打开面板或修改会话。
+	if (!HasAuthority() || !CanOpenInventoryForInteractor(Cast<APawn>(EventData.Instigator.Get())))
 	{
 		return false;
 	}
 
-	const APawn* InteractingPawn = Cast<APawn>(const_cast<AActor*>(Cast<AActor>(EventData.Instigator.Get())));
-	if (!CanOpenInventoryForInteractor(InteractingPawn))
-	{
-		return false;
-	}
-
-	const int32 SelectedInteractionIndex = UInteractionStatics::GetInteractionOptionIndexFromEventData(EventData);
-	return FindInventoryInteractionOptionByIndex(SelectedInteractionIndex) != nullptr;
+	// 列表可包含其他对象，直接在本对象的操作集合里复核身份。
+	return UInteractionStatics::FindContainerAction(InventoryInteractionOptions, InteractionEventTag) != nullptr;
 }
 
 bool AAOCharacter::ExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData)
 {
-	if (!HasAuthority())
-	{
-		return false;
-	}
-
-	APawn* InteractingPawn = Cast<APawn>(const_cast<AActor*>(Cast<AActor>(EventData.Instigator.Get())));
-	if (!CanOpenInventoryForInteractor(InteractingPawn))
-	{
-		return false;
-	}
-
-	AAOPlayerController* PlayerController = Cast<AAOPlayerController>(InteractingPawn->GetController());
-	UAOInventoryComponent* InventoryComponent = GetInventoryComponent();
-	if (!PlayerController || InventoryComponent == nullptr)
-	{
-		return false;
-	}
-
-	const int32 SelectedInteractionIndex = UInteractionStatics::GetInteractionOptionIndexFromEventData(EventData);
-	const FInteractionOption* SelectedOption = FindInventoryInteractionOptionByIndex(SelectedInteractionIndex);
-	if (!SelectedOption)
-	{
-		return false;
-	}
-
-	if (UAOInteractionSessionComponent* SessionComponent = PlayerController->GetInteractionSessionComponent())
-	{
-		// 这轮先把角色背包接入既有容器会话，避免提前扩成角色专用多容器 UI。
-		UAOContainerInteractionSessionModel* SessionModel = NewObject<UAOContainerInteractionSessionModel>(SessionComponent);
-		SessionModel->InitializeContainerSession(this, InventoryComponent);
-		SessionModel->SetSessionWidgetClass(SelectedOption->InteractionWidgetClass.LoadSynchronous());
-		SessionComponent->StartSession(SessionModel);
-		return true;
-	}
-
-	return false;
+	// 目标角色只决定谁能看到自己的背包，以及这次选择对应哪项配置。会话的创建和替换归查看者。
+	const APawn* Viewer = Cast<APawn>(EventData.Instigator.Get());
+	if (!HasAuthority() || !CanOpenInventoryForInteractor(Viewer)) return false;
+	const auto* Option = UInteractionStatics::FindContainerAction(InventoryInteractionOptions, InteractionEventTag);
+	return Option && UAOInteractionSessionComponent::OpenContainerFor(Viewer, GetInventoryComponent(), *Option);
 }
 
 UAOInventoryComponent* AAOCharacter::GetInventoryComponent()
@@ -237,22 +255,8 @@ const UAOInventoryComponent* AAOCharacter::GetInventoryComponent() const
 
 bool AAOCharacter::CanOpenInventoryAsContainer() const
 {
-	if (GetInventoryComponent() == nullptr)
-	{
-		return false;
-	}
-
-	if (IsPlayerControlled() && !IsDeadForInventoryInteraction())
-	{
-		return false;
-	}
-
-	//if (IsA<AAOEnemy>() && !IsDeadForInventoryInteraction())
-	//{
-	//	return false;
-	//}
-
-	return true;
+	// 旧入口对活敌人返回可用，实际打开时才拒绝。统一资格后，死亡仍可查看尚未销毁的背包。
+	return GetInventoryComponent() && ((!IsPlayerControlled() && !IsA<AAOEnemy>()) || IsDeadForInventoryInteraction());
 }
 
 void AAOCharacter::DisableMovementAndCollision()
@@ -286,38 +290,8 @@ void AAOCharacter::HandleStateTreeChange()
 
 bool AAOCharacter::CanOpenInventoryForInteractor(const APawn* InteractingPawn) const
 {
-	if (InteractingPawn == nullptr)
-	{
-		return false;
-	}
-
-	if (!CanOpenInventoryAsContainer())
-	{
-		return false;
-	}
-
-	const AAOCharacter* InteractingCharacter = Cast<AAOCharacter>(InteractingPawn);
-	if (InteractingCharacter == nullptr)
-	{
-		return false;
-	}
-
-	if (InteractingCharacter == this)
-	{
-		return true;
-	}
-
-	if (IsDeadForInventoryInteraction())
-	{
-		return true;
-	}
-
-	if (IsPlayerControlled())
-	{
-		return false;
-	}
-
-	return !IsA<AAOEnemy>();
+	// 访问者必须是项目角色。被观察者的存活状态和库存资格由下层统一判断。
+	return IsValid(InteractingPawn) && InteractingPawn->IsA<AAOCharacter>() && CanOpenInventoryAsContainer();
 }
 
 bool AAOCharacter::IsDeadForInventoryInteraction() const
@@ -331,18 +305,11 @@ bool AAOCharacter::IsDeadForInventoryInteraction() const
 	return AbilitySystemComponent->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()) <= KINDA_SMALL_NUMBER;
 }
 
-const FInteractionOption* AAOCharacter::FindInventoryInteractionOptionByIndex(int32 InteractionOptionIndex) const
-{
-	if (!InventoryInteractionOptions.IsValidIndex(InteractionOptionIndex))
-	{
-		return nullptr;
-	}
 
-	return &InventoryInteractionOptions[InteractionOptionIndex];
-}
 
 const FInteractionOption* AAOCharacter::GetDefaultInventoryInteractionOption() const
 {
+	// 调试命令没有选择具体操作。跳过空配置和无法加载的面板，保持蓝图作者定义的顺序。
 	for (const FInteractionOption& InteractionOption : InventoryInteractionOptions)
 	{
 		if (InteractionOption.InteractionWidgetClass.IsNull())
@@ -421,6 +388,7 @@ void AAOCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCompone
 	AOExtPawnComp->CheckDefaultInitialization();
 }
 
+// 追加角色数据及走路选择的复制规则。拥有者保留本地输入，其他机器使用服务器确认的值。
 void AAOCharacter::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
@@ -428,6 +396,7 @@ void AAOCharacter::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& O
 	DOREPLIFETIME(AAOCharacter, CharacterLevel);
 	DOREPLIFETIME(AAOCharacter, CharacterXP);
 	DOREPLIFETIME(AAOCharacter, AvailableAttributePoints);
+	DOREPLIFETIME_CONDITION(AAOCharacter, bPlayerWalkRequested, COND_SkipOwner);
 }
 
 void AAOCharacter::SetCharacterLevel(int32 NewLevel)

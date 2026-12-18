@@ -21,6 +21,7 @@
 #include "AegisOdyssey/UI/ViewModel/MVVM_ItemHoverTooltip.h"
 #include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryItemContextMenuWidget.h"
 #include "Blueprint/DragDropOperation.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "InputCoreTypes.h"
 #include "UObject/SoftObjectPath.h"
 
@@ -227,13 +228,8 @@ void UAOInventoryUI::RequestOpenInventoryItemContextMenu(
 	UAOInventoryItemInstance* ItemInstance,
 	const FVector2D& ScreenSpacePosition)
 {
-	if (!InventoryItemContextMenuClass)
-	{
-		InventoryItemContextMenuClass =
-			AOInventoryUIPrivate::DefaultInventoryItemContextMenuClassPath.TryLoadClass<UAOInventoryItemContextMenuWidget>();
-	}
-
-	if (GetOwningPlayer() == nullptr)
+	// 点击时重新检查动作，不能用悬停时的结果执行。空列表保留原卡片，也无需加载菜单。
+	if (!GetOwningPlayer() || !SourceInventory)
 	{
 		return;
 	}
@@ -249,6 +245,11 @@ void UAOInventoryUI::RequestOpenInventoryItemContextMenu(
 	{
 		if (!InventoryItemContextMenuClass)
 		{
+			InventoryItemContextMenuClass =
+				AOInventoryUIPrivate::DefaultInventoryItemContextMenuClassPath.TryLoadClass<UAOInventoryItemContextMenuWidget>();
+		}
+		if (!InventoryItemContextMenuClass)
+		{
 			return;
 		}
 
@@ -259,11 +260,7 @@ void UAOInventoryUI::RequestOpenInventoryItemContextMenu(
 		}
 	}
 
-	if (SourceInventory == nullptr)
-	{
-		return;
-	}
-
+	// 库存持有菜单快照。交齐这次点击的来源、位置和动作后，再由菜单统一接管焦点。
 	UMVVM_InventoryItemContextMenu* ContextMenuViewModel = SourceInventory->GetOrCreateContextMenuViewModel();
 	if (ContextMenuViewModel == nullptr)
 	{
@@ -278,15 +275,7 @@ void UAOInventoryUI::RequestOpenInventoryItemContextMenu(
 		ScreenSpacePosition,
 		MenuActions);
 
-	ActiveContextMenuWidget->SetContextMenuViewModel(ContextMenuViewModel);
-	ActiveContextMenuWidget->InitializeForInventorySlot();
-
-	if (!ActiveContextMenuWidget->IsInViewport())
-	{
-		ActiveContextMenuWidget->AddToViewport(1000);
-	}
-
-	ActiveContextMenuWidget->SetKeyboardFocus();
+	ActiveContextMenuWidget->OpenMenu(ContextMenuViewModel);
 }
 
 void UAOInventoryUI::RequestOpenCraftingRecipeContextMenu(
@@ -295,6 +284,7 @@ void UAOInventoryUI::RequestOpenCraftingRecipeContextMenu(
 	const FText& InfoText,
 	const FVector2D& ScreenSpacePosition)
 {
+	// 先检查配方和玩家，再准备动作及产物信息。成功后按库存菜单相同的顺序收起悬停卡并显示菜单。
 	if (!RecipeRowName.IsValid() || GetOwningPlayer() == nullptr)
 	{
 		return;
@@ -376,15 +366,7 @@ void UAOInventoryUI::RequestOpenCraftingRecipeContextMenu(
 		ScreenSpacePosition,
 		MenuActions);
 
-	ActiveContextMenuWidget->SetContextMenuViewModel(ContextMenuViewModel);
-	ActiveContextMenuWidget->InitializeForInventorySlot();
-
-	if (!ActiveContextMenuWidget->IsInViewport())
-	{
-		ActiveContextMenuWidget->AddToViewport(1000);
-	}
-
-	ActiveContextMenuWidget->SetKeyboardFocus();
+	ActiveContextMenuWidget->OpenMenu(ContextMenuViewModel);
 }
 
 bool UAOInventoryUI::TryResolveInventorySlotContext(
@@ -398,6 +380,35 @@ bool UAOInventoryUI::TryResolveInventorySlotContext(
 UMVVM_ItemHoverTooltip* UAOInventoryUI::GetItemHoverTooltipViewModel() const
 {
 	return UAOCombatFeedbackBlueprintLibrary::GetItemHoverTooltipViewModel(this);
+}
+
+void UAOInventoryUI::PositionItemPopup(UUserWidget& Popup, UWidget* Panel, const FVector2D& ScreenPosition, float HorizontalGap)
+{
+	// 换行、提示和动作数都会改变高度。面板挂入视口后按本次内容测量，并把坐标换算到玩家的布局空间。
+	if (!Popup.GetOwningPlayer())
+	{
+		return;
+	}
+	Popup.ForceLayoutPrepass();
+	const FGeometry Screen = UWidgetLayoutLibrary::GetPlayerScreenWidgetGeometry(Popup.GetOwningPlayer());
+	const FVector2D Point = Screen.AbsoluteToLocal(ScreenPosition);
+	const FVector2D Size = (Panel ? Panel : &Popup)->GetDesiredSize();
+	const FVector2D ViewSize = Screen.GetLocalSize();
+
+	// 左右两侧的列表都向屏幕中间展开。限制水平和垂直位置，尽量让整张卡片留在视口内。
+	const double Left = Point.X < ViewSize.X * .5 ? Point.X + HorizontalGap : Point.X - HorizontalGap - Size.X;
+	const FVector2D Position(
+		FMath::Clamp(Left, 8., FMath::Max(8., ViewSize.X - Size.X - 8.)),
+		FMath::Clamp(Point.Y - Size.Y * .5, 8., FMath::Max(8., ViewSize.Y - Size.Y - 8.)));
+	if (Panel)
+	{
+		// 全屏菜单依靠外层接收空白处点击，只有内容面板能移动。
+		Panel->SetRenderTranslation(Position);
+	}
+	else
+	{
+		Popup.SetPositionInViewport(Position, false);
+	}
 }
 
 TArray<FAOInventoryItemContextAction> UAOInventoryUI::BuildInventoryItemContextActions(
@@ -455,10 +466,19 @@ bool UAOInventoryUI::ExecuteInventoryItemContextAction(
 	UAOInventoryItemInstance* ItemInstance,
 	FName CraftingRecipeRowName)
 {
-	(void)ItemInstance;
-
+	// 丢弃只发送打开菜单时已经选好的源格，服务端复核整批。旧面板即使还持有菜单也不能操作换人后的库存。
 	switch (Action.ActionType)
 	{
+	case EAOInventoryItemActionType::Drop:
+		if (!ItemInstance || !SourceInventory || !SourceInventory->CanDropFrom(GetOwningPlayerPawn()) ||
+			Action.DropSlots.IsEmpty()) return false;
+		// 所有界面由本地玩家的控制器发起。箱子、他人库存和生产设施无需先改成客户端所有。
+		if (auto* Session = GetOwningInteractionSessionComponent())
+		{
+			Session->ServerDropInventoryItems(SourceInventory, Action.DropSlots);
+			return true;
+		}
+		return false;
 	case EAOInventoryItemActionType::Use:
 		RequestUseInventoryItem(SourceInventory, SourceSlotIndex);
 		return true;
@@ -726,6 +746,7 @@ UAOSkillSlotInventoryComponent* UAOInventoryUI::ResolveSkillSlotInventoryFromDis
 
 void UAOInventoryUI::ShowHoverTooltip(const FGeometry& InGeometry)
 {
+	// 只读快照也能显示物品说明。找不到物品时只撤回本格的卡片，避免误关刚进入的相邻格。
 	UMVVM_ItemHoverTooltip* TooltipViewModel = GetItemHoverTooltipViewModel();
 	if (TooltipViewModel == nullptr)
 	{
@@ -739,8 +760,14 @@ void UAOInventoryUI::ShowHoverTooltip(const FGeometry& InGeometry)
 		return;
 	}
 
+	// 复用右键入口的动作列表，装备格和普通库存格各自决定是否有操作，不按物品种类猜测。
+	UAOInventoryComponent* Inventory = nullptr;
+	UAOInventoryItemInstance* Item = nullptr;
+	int32 SlotIndex = INDEX_NONE;
+	const bool bHasActions = ResolveInventoryItemContextMenuRequest(Inventory, SlotIndex, Item)
+		&& !BuildInventoryItemContextActions(Inventory, SlotIndex, Item).IsEmpty();
 	const FVector2D ScreenSpacePosition = InGeometry.LocalToAbsolute(InGeometry.GetLocalSize() * 0.5f);
-	TooltipViewModel->ShowTooltip(ItemDefinition, ScreenSpacePosition, this);
+	TooltipViewModel->ShowTooltip(ItemDefinition, ScreenSpacePosition, this, bHasActions, InGeometry.GetLocalSize().X);
 }
 
 void UAOInventoryUI::HideHoverTooltip()

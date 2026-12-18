@@ -52,6 +52,8 @@ UAOCombatMessageSubsystem* UAOCombatMessageSubsystem::Get(const UObject* WorldCo
 	return nullptr;
 }
 
+// 当前世界先消费一次正式结算。服务端接着找出该事件涉及的玩家，只向远端控制器转发，
+// 避免单机或监听服主机的客户端 RPC 在同一个世界再次派送同一击。
 void UAOCombatMessageSubsystem::BroadcastCombatResult(const FAOCombatResultMessage& Message)
 {
 	// 广播侧不对消息做任何二次改写。
@@ -79,7 +81,10 @@ void UAOCombatMessageSubsystem::BroadcastCombatResult(const FAOCombatResultMessa
 
 	for (AAOPlayerController* PlayerController : RelevantControllers)
 	{
-		PlayerController->ClientBroadcastCombatResultMessage(Message);
+		if (!PlayerController->IsLocalController())
+		{
+			PlayerController->ClientBroadcastCombatResultMessage(Message);
+		}
 	}
 }
 

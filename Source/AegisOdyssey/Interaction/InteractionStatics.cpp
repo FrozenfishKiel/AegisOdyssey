@@ -2,6 +2,7 @@
 
 
 #include "InteractionStatics.h"
+#include "NativeGameplayTags.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(InteractionStatics)
 
@@ -29,17 +30,18 @@ AActor* UInteractionStatics::GetActorFromInteractableTarget(TScriptInterface<IIn
 	return nullptr;
 }
 
-FName UInteractionStatics::GetComponentNameFromInteractableTarget(TScriptInterface<IInteractableTarget> InteractableTarget)
-{
-	if (UObject* Object = InteractableTarget.GetObject())
-	{
-		if (UActorComponent* ActorComp = Cast<UActorComponent>(Object))
-		{
-			return ActorComp->GetFName();
-		}
-	}
+UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_OpenInventory, "Interaction.OpenInventory");
 
-	return NAME_None;
+FGameplayTag UInteractionStatics::GetContainerAction(const FInteractionOption& Option)
+{
+	// 既有蓝图只有打开会话一项。仅补缺省配置，不回写资产或依赖本地化文案。
+	return Option.ActionTag.IsValid() ? Option.ActionTag : TAG_OpenInventory.GetTag();
+}
+
+const FInteractionOption* UInteractionStatics::FindContainerAction(const TArray<FInteractionOption>& Options, FGameplayTag Action)
+{
+	// 原配置仍提供会话类，绝不把玩家列表的位置当成对象里的数组下标。
+	return Options.FindByPredicate([Action](const auto& Option) { return GetContainerAction(Option) == Action; });
 }
 
 TScriptInterface<IInteractableTarget> UInteractionStatics::ResolveInteractableTarget(AActor* TargetActor, FName TargetComponentName)
@@ -49,7 +51,7 @@ TScriptInterface<IInteractableTarget> UInteractionStatics::ResolveInteractableTa
 		return TScriptInterface<IInteractableTarget>();
 	}
 
-	// 优先按组件名恢复组件侧交互目标，保证统一交互链未来也能覆盖组件型交互对象。
+	// 请求指明了组件时只认该组件。组件消失后不得把同一条请求改交给它的宿主。
 	if (TargetComponentName != NAME_None)
 	{
 		TArray<UActorComponent*> ActorComponents;
@@ -67,50 +69,9 @@ TScriptInterface<IInteractableTarget> UInteractionStatics::ResolveInteractableTa
 				return InteractableComponent;
 			}
 		}
+		return {};
 	}
 
 	TScriptInterface<IInteractableTarget> InteractableActor(TargetActor);
 	return InteractableActor;
-}
-
-void UInteractionStatics::AppendInteractableTargetsFromHitResult(const FHitResult& HitResult,
-	TArray<TScriptInterface<IInteractableTarget>>& OutInteractableTargets)
-{
-	// 先尝试把命中的 Actor 自身当成交互目标。
-	TScriptInterface<IInteractableTarget> InteractableActor(HitResult.GetActor());
-	if (InteractableActor)
-	{
-		OutInteractableTargets.AddUnique(InteractableActor);
-	}
-
-	// 再尝试把命中的具体组件当成交互目标。
-	TScriptInterface<IInteractableTarget> InteractableComponent(HitResult.GetComponent());
-	if (InteractableComponent)
-	{
-		OutInteractableTargets.AddUnique(InteractableComponent);
-	}
-}
-
-bool UInteractionStatics::TryExecuteInteraction(TScriptInterface<IInteractableTarget> InteractableTarget,
-	const FGameplayTag& InteractionEventTag, FGameplayEventData& Payload)
-{
-	if (!InteractableTarget)
-	{
-		return false;
-	}
-
-	// 先允许目标补充上下文，再决定是否可以执行。
-	InteractableTarget->CustomizeInteractionEventData(InteractionEventTag, Payload);
-
-	if (!InteractableTarget->CanExecuteInteraction(InteractionEventTag, Payload))
-	{
-		return false;
-	}
-
-	return InteractableTarget->ExecuteInteraction(InteractionEventTag, Payload);
-}
-
-int32 UInteractionStatics::GetInteractionOptionIndexFromEventData(const FGameplayEventData& Payload)
-{
-	return FMath::Max(FMath::RoundToInt(Payload.EventMagnitude), 0);
 }

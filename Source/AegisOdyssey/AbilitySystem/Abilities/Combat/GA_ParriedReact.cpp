@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "GA_ParriedReact.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
@@ -8,14 +9,13 @@
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "AegisOdyssey/Character/AOCharacterCombatManagerComponent.h"
 #include "Animation/AnimMontage.h"
-#include "GameFramework/Controller.h"
-#include "GameFramework/CharacterMovementComponent.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GA_ParriedReact)
 
 UGA_ParriedReact::UGA_ParriedReact(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat_Reaction));
 	bRetriggerInstancedAbility = true;
 
 	FAbilityTriggerData Trigger;
@@ -39,6 +39,8 @@ bool UGA_ParriedReact::CanActivateAbility(
 	return ActorInfo != nullptr && ActorInfo->AvatarActor.IsValid();
 }
 
+// 先执行父类及蓝图入口；若蓝图已结束则不再创建任务。动画缺失时统一收尾，否则应用配置效果，
+// 再监听允许移动和结束事件并启动动画任务；配置效果仍按自身的持续时间管理，不由移动锁代管。
 void UGA_ParriedReact::ActivateAbility(
 	const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo,
@@ -46,6 +48,10 @@ void UGA_ParriedReact::ActivateAbility(
 	const FGameplayEventData* TriggerEventData)
 {
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
+	if (!IsActive())
+	{
+		return;
+	}
 
 	Montage = ReactMontage.LoadSynchronous();
 	if (Montage == nullptr)
@@ -73,6 +79,8 @@ void UGA_ParriedReact::ActivateAbility(
 	PlayMontageAnimation();
 }
 
+// 拒绝重复结束；GAS 正在锁定时延后完整收尾。先解除任务回调并清理本反应状态，再让父类结束任务。
+// 蒙太奇任务必须收到 TaskOwnerEnded，才会停止自己播放的动画；提前 EndTask 会丢失这项所有权清理。
 void UGA_ParriedReact::EndAbility(
 	const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo,
@@ -80,9 +88,22 @@ void UGA_ParriedReact::EndAbility(
 	bool bReplicateEndAbility,
 	bool bWasCancelled)
 {
+	if (!IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+	if (ScopeLockCount > 0)
+	{
+		WaitingToExecute.Add(FPostLockDelegate::CreateUObject(this, &ThisClass::EndAbility,
+			Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled));
+		return;
+	}
 	if (MontageTask != nullptr)
 	{
-		MontageTask->EndTask();
+		MontageTask->OnBlendOut.RemoveAll(this);
+		MontageTask->OnCompleted.RemoveAll(this);
+		MontageTask->OnInterrupted.RemoveAll(this);
+		MontageTask->OnCancelled.RemoveAll(this);
 		MontageTask = nullptr;
 	}
 
@@ -130,9 +151,16 @@ void UGA_ParriedReact::OnMontageCancelled()
 	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }
 
+// 动画事件只归还本反应的移动锁，其他反应及外部输入限制仍由各自持有者管理。
 void UGA_ParriedReact::OnAllowMoveEvent(FGameplayEventData Payload)
 {
-	ReleaseMoveLock();
+	if (AAOCharacter* Character = GetLyraCharacterFromActorInfo())
+	{
+		if (UAOCharacterCombatManagerComponent* Combat = Character->FindComponentByClass<UAOCharacterCombatManagerComponent>())
+		{
+			Combat->ReleaseParriedMoveLock();
+		}
+	}
 }
 
 void UGA_ParriedReact::OnFinishEvent(FGameplayEventData Payload)
@@ -197,24 +225,5 @@ void UGA_ParriedReact::ApplyActivateEffectToSelf()
 	if (SpecHandle.IsValid())
 	{
 		ASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
-	}
-}
-
-void UGA_ParriedReact::ReleaseMoveLock() const
-{
-	if (AAOCharacter* OwnerCharacter = GetLyraCharacterFromActorInfo())
-	{
-		if (AController* Controller = OwnerCharacter->GetController())
-		{
-			Controller->SetIgnoreMoveInput(false);
-		}
-
-		if (UCharacterMovementComponent* MovementComponent = OwnerCharacter->GetCharacterMovement())
-		{
-			if (MovementComponent->MovementMode == MOVE_None)
-			{
-				MovementComponent->SetMovementMode(MOVE_Walking);
-			}
-		}
 	}
 }

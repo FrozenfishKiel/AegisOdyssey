@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "AOSkillAbility_VolcanoBurst.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
@@ -21,6 +22,7 @@
 UAOSkillAbility_VolcanoBurst::UAOSkillAbility_VolcanoBurst(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	StartSequenceEventTag = AOSkillEventTags::GameplayEvent_Skill_VolcanoBurst_StartSequence;
 	RuntimeActorClass = AAOSkillAreaSequenceRuntime_VolcanoBurst::StaticClass();
 }

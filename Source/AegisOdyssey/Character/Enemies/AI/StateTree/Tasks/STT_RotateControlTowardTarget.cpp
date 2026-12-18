@@ -16,6 +16,7 @@ FSTT_RotateControlTowardTarget::FSTT_RotateControlTowardTarget()
 	bShouldCopyBoundPropertiesOnExitState = false;
 }
 
+// 观察任务随巡逻一起启动，进入时可能还没有对象。独立转向动作需要有效目标才能继续。
 EStateTreeRunStatus FSTT_RotateControlTowardTarget::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -31,7 +32,7 @@ EStateTreeRunStatus FSTT_RotateControlTowardTarget::EnterState(FStateTreeExecuti
 		return EStateTreeRunStatus::Failed;
 	}
 
-	if (ResolveTargetActor(Context) == nullptr)
+	if (!InstanceData.bFollowAttention && ResolveTargetActor(Context) == nullptr)
 	{
 		UE_LOG(LogStateTree, Warning, TEXT("FSTT_RotateControlTowardTarget::EnterState: TargetActor is missing."));
 		return EStateTreeRunStatus::Failed;
@@ -40,9 +41,30 @@ EStateTreeRunStatus FSTT_RotateControlTowardTarget::EnterState(FStateTreeExecuti
 	return EStateTreeRunStatus::Running;
 }
 
+// 观察任务根据绑定值设置或清除控制器的 Gameplay 焦点，转向由控制器更新。动作任务沿原插值和完成条件推进。
 EStateTreeRunStatus FSTT_RotateControlTowardTarget::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+
+	if (InstanceData.bFollowAttention)
+	{
+		if (AAIController* Controller = InstanceData.AIController)
+		{
+			AActor* Attention = IsValid(InstanceData.TargetActor) ? InstanceData.TargetActor.Get() : nullptr;
+			if (Controller->GetFocusActorForPriority(EAIFocusPriority::Gameplay) != Attention)
+			{
+				if (Attention)
+				{
+					Controller->SetFocus(Attention, EAIFocusPriority::Gameplay);
+				}
+				else
+				{
+					Controller->ClearFocus(EAIFocusPriority::Gameplay);
+				}
+			}
+		}
+		return EStateTreeRunStatus::Running;
+	}
 
 	const float CurrentWorldTimeSeconds = GetCurrentWorldTimeSeconds(Context);
 	if (CurrentWorldTimeSeconds >= 0.0f && InstanceData.StartTimeSeconds >= 0.0f)
@@ -112,6 +134,16 @@ EStateTreeRunStatus FSTT_RotateControlTowardTarget::Tick(FStateTreeExecutionCont
 	}
 
 	return EStateTreeRunStatus::Running;
+}
+
+// 观察模式退出时清除控制器的 Gameplay 焦点，后续转向由控制器其余有效焦点决定。
+void FSTT_RotateControlTowardTarget::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	const FInstanceDataType& Data = Context.GetInstanceData(*this);
+	if (Data.bFollowAttention && IsValid(Data.AIController))
+	{
+		Data.AIController->ClearFocus(EAIFocusPriority::Gameplay);
+	}
 }
 
 AAIController* FSTT_RotateControlTowardTarget::ResolveAIController(const FStateTreeExecutionContext& Context) const

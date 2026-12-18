@@ -7,7 +7,7 @@
 #include "AOHarvestWindow.generated.h"
 
 // 采集命中窗是采集动作的正式结算入口。
-// 只要蒙太奇挂了这个 NotifyState，GA_Harvest 就会在窗口打开时提交一次采集命中；没挂这个窗，挥击只会播动画，不会采集成功。
+// 通知界定本次采集的有效时段。挥击任务只在窗内采样，配置了近战命中效果的工具会持续扫过整段轨迹。
 UCLASS(DisplayName = "HarvestWindow")
 class AEGISODYSSEY_API UAOHarvestWindow : public UAnimNotifyState
 {

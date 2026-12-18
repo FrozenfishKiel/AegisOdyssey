@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "MVVM_HUD.h"
+#include "AegisOdyssey/AbilitySystem/Attributes/Core/AOSurvivalAttributeSet.h"
 
 #include "AegisOdyssey/AOCombatResultMessage.h"
 #include "AegisOdyssey/AOStateTags.h"
@@ -30,6 +31,23 @@ namespace MVVMHUDPrivate
 		FGameplayAttribute Attribute;
 		TFunction<void(UMVVM_HUD&, float)> ApplyValue;
 	};
+
+	// 上限无效时留空，省去初始化期间的 0/0。数据就绪后按玩家语言格式化当前值和上限。
+	// 向上取整，让不足一点的正值仍可见。
+	FText FormatResourceReadout(float Current, float Maximum)
+	{
+		if (Maximum <= 0.0f)
+		{
+			return FText::GetEmpty();
+		}
+
+		FNumberFormattingOptions NumberFormat = FNumberFormattingOptions::DefaultNoGrouping();
+		NumberFormat.SetMaximumFractionalDigits(0).SetRoundingMode(ERoundingMode::ToPositiveInfinity);
+		return FText::Format(
+			NSLOCTEXT("AOHUD", "ResourceReadout", "{0}/{1}"),
+			FText::AsNumber(Current, &NumberFormat),
+			FText::AsNumber(Maximum, &NumberFormat));
+	}
 }
 
 UMVVM_HUD::UMVVM_HUD(const FObjectInitializer& ObjectInitializer)
@@ -95,7 +113,9 @@ void UMVVM_HUD::SetPlayerViewModelParams(const FPlayerMainHUDViewModelParams& Pa
 
 void UMVVM_HUD::OnParamSet_Implementation()
 {
+	// 观察源切换时同步更新生存状态，避免新界面沿用上一个角色的读数。
 	EnsureChildViewModels();
+	RefreshSurvivalStatus();
 
 	UAOAbilitySystem* SourceASC = GetSourceASC();
 	if (SourceASC == nullptr)
@@ -158,12 +178,15 @@ UAOSkillComponent* UMVVM_HUD::GetSourceSkillComponent() const
 	return PlayerViewModelParams.SkillComponent.Get();
 }
 
+// 镜像变化时更新复制标记，并刷新血条的比例和读数。
+// 子 ViewModel 就绪时始终同步输入，它可能在上次写入镜像之后才创建。
 void UMVVM_HUD::SetHealth(float InHealth)
 {
 	if (UE_MVVM_SET_PROPERTY_VALUE(Health, InHealth))
 	{
 		MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, Health, this);
 		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthPercent);
+		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthReadout);
 	}
 
 	if (CombatResourcesViewModel != nullptr)
@@ -172,12 +195,15 @@ void UMVVM_HUD::SetHealth(float InHealth)
 	}
 }
 
+// 上限镜像变化时更新复制标记，并通知血条刷新比例和读数。
+// 子 ViewModel 就绪时始终同步上限，包含首次接到相同初值的情况。
 void UMVVM_HUD::SetMaxHealth(float InMaxHealth)
 {
 	if (UE_MVVM_SET_PROPERTY_VALUE(MaxHealth, InMaxHealth))
 	{
 		MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, MaxHealth, this);
 		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthPercent);
+		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthReadout);
 	}
 
 	if (CombatResourcesViewModel != nullptr)
@@ -191,12 +217,20 @@ float UMVVM_HUD::GetHealthPercent() const
 	return MaxHealth > 0.0f ? Health / MaxHealth : 0.0f;
 }
 
+// 读取与填充比例相同的生命镜像，由资源条格式化函数处理未就绪状态及整数读数。
+FText UMVVM_HUD::GetHealthReadout() const
+{
+	return MVVMHUDPrivate::FormatResourceReadout(Health, MaxHealth);
+}
+
+// 上限镜像变化时标记复制并更新体力比例和读数。已就绪的子 ViewModel 始终接收本次上限。
 void UMVVM_HUD::SetMaxVigor(float InMaxVigor)
 {
 	if (UE_MVVM_SET_PROPERTY_VALUE(MaxVigor, InMaxVigor))
 	{
 		MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, MaxVigor, this);
 		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorPercent);
+		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorReadout);
 	}
 
 	if (CombatResourcesViewModel != nullptr)
@@ -210,12 +244,20 @@ float UMVVM_HUD::GetVigorPercent() const
 	return MaxVigor > 0.0f ? Vigor / MaxVigor : 0.0f;
 }
 
+// 读取体力条原有的当前值和上限，通过同一套资源条格式化逻辑返回读数。
+FText UMVVM_HUD::GetVigorReadout() const
+{
+	return MVVMHUDPrivate::FormatResourceReadout(Vigor, MaxVigor);
+}
+
+// 当前体力镜像变化时先标记复制，再通知比例和读数。已就绪的子 ViewModel 始终接收本次输入。
 void UMVVM_HUD::SetVigor(float InVigor)
 {
 	if (UE_MVVM_SET_PROPERTY_VALUE(Vigor, InVigor))
 	{
 		MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, Vigor, this);
 		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorPercent);
+		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorReadout);
 	}
 
 	if (CombatResourcesViewModel != nullptr)
@@ -257,16 +299,24 @@ void UMVVM_HUD::SetMaxStamina(float InMaxStamina)
 	}
 }
 
-void UMVVM_HUD::SetInteractionOptions(const TArray<FInteractionOption>& InInteractionOptions)
+void UMVVM_HUD::SetInteractionOptions(const TArray<FInteractionOption>& InInteractionOptions, int32 SelectedIndex)
 {
-	InteractionOptions = InInteractionOptions;
-	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetInteractionOptions);
+	// 整个快照一致后再通知。滚轮只改选中项，避免消费者重新建立所有行。
+	const bool bChanged = InteractionOptions != InInteractionOptions;
+	if (!bChanged && SelectedInteractionIndex == SelectedIndex) return;
+	SelectedInteractionIndex = SelectedIndex;
+	if (bChanged)
+	{
+		InteractionOptions = InInteractionOptions;
+		UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetInteractionOptions);
+	}
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetPrimaryInteractionOption);
 }
 
 FInteractionOption UMVVM_HUD::GetPrimaryInteractionOption() const
 {
-	return InteractionOptions.Num() > 0 ? InteractionOptions[0] : FInteractionOption();
+	// 目标离场时不给旧界面的读者默认补另一项。
+	return InteractionOptions.IsValidIndex(SelectedInteractionIndex) ? InteractionOptions[SelectedInteractionIndex] : FInteractionOption();
 }
 
 void UMVVM_HUD::RefreshSkillObservationData()
@@ -389,27 +439,35 @@ void UMVVM_HUD::ClearPendingInventoryAcquisitionList()
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetPendingInventoryAcquisitionList);
 }
 
+// 复制已写入生命镜像，这里只发出界面刷新通知并记录现有诊断日志。
 void UMVVM_HUD::OnRep_Health()
 {
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthPercent);
+	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthReadout);
 	UE_LOG(LogAegisOdysseyPlayer, Warning, TEXT("客户端获得 Health"));
 }
 
+// 复制已写入上限镜像，通知血条重新计算百分比与读数，再保留原有诊断日志。
 void UMVVM_HUD::OnRep_MaxHealth()
 {
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthPercent);
+	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetHealthReadout);
 	UE_LOG(LogAegisOdysseyPlayer, Warning, TEXT("客户端获得 MaxHealth"));
 }
 
+// 上限已经由复制写入镜像，通知体力条重读比例与数值，然后记录原有诊断日志。
 void UMVVM_HUD::OnRep_MaxVigor()
 {
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorPercent);
+	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorReadout);
 	UE_LOG(LogAegisOdysseyPlayer, Warning, TEXT("客户端获得 MaxVigor"));
 }
 
+// 当前体力已经由复制写入镜像，通知体力条刷新比例和读数，再记录原有诊断日志。
 void UMVVM_HUD::OnRep_Vigor()
 {
 	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorPercent);
+	UE_MVVM_BROADCAST_FIELD_VALUE_CHANGED(GetVigorReadout);
 	UE_LOG(LogAegisOdysseyPlayer, Warning, TEXT("客户端获得 Vigor"));
 }
 
@@ -545,6 +603,18 @@ void UMVVM_HUD::BindAttributeDelegates()
 			});
 	}
 
+	// 即使客户端属性集尚在复制，也先登记属性委托，初次复制后会刷新生存读数。
+	const FGameplayAttribute SurvivalAttributes[] = {
+		UAOSurvivalAttributeSet::GetSatietyAttribute(),
+		UAOSurvivalAttributeSet::GetHydrationAttribute(),
+		UAOSurvivalAttributeSet::GetCarryWeightAttribute(),
+		UAOSurvivalAttributeSet::GetMaxCarryWeightAttribute()
+	};
+	for (const FGameplayAttribute& Attribute : SurvivalAttributes)
+	{
+		RegisterAttributeDelegate(SourceASC, Attribute, [this](float) { RefreshSurvivalStatus(); });
+	}
+
 	BoundAttributeASC = SourceASC;
 }
 
@@ -589,6 +659,31 @@ void UMVVM_HUD::RegisterAttributeDelegate(
 		});
 
 	ActiveAttributeBindings.Add(MoveTemp(BindingRecord));
+}
+
+const FAOHUDSurvivalStatus& UMVVM_HUD::GetSurvivalStatus() const
+{
+	// 初次挂载的 HUD 可以直接取当前快照，无需等下一次属性变化。
+	return SurvivalStatus;
+}
+
+void UMVVM_HUD::RefreshSurvivalStatus()
+{
+	const UAOAbilitySystem* ASC = GetSourceASC();
+	const UAOSurvivalAttributeSet* Survival = ASC != nullptr ? ASC->GetSet<UAOSurvivalAttributeSet>() : nullptr;
+	FAOHUDSurvivalStatus Status;
+	if (Survival != nullptr)
+	{
+		// 背包按克计算，快照转换到 HUD 的千克单位。饱食和水分沿用属性的 0 到 100 范围。
+		Status.CarryWeightKg = Survival->GetCarryWeight() / 1000.f;
+		Status.MaxCarryWeightKg = Survival->GetMaxCarryWeight() / 1000.f;
+		Status.Satiety = Survival->GetSatiety();
+		Status.Hydration = Survival->GetHydration();
+		Status.bAvailable = true;
+	}
+
+	// 解绑时发布空快照使读数隐藏，有效数据整体提交使三个格子共享同一时点。
+	UE_MVVM_SET_PROPERTY_VALUE(SurvivalStatus, Status);
 }
 
 void UMVVM_HUD::RefreshLocalCombatStateFromSource()

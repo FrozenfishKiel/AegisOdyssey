@@ -12,9 +12,9 @@ aliases:
 
 # GameplayFramework 已锁定设计
 
-更新时间：2026-05-19  
+更新时间：2026-12-17 复核工作台操作位，其余章节沿用 2026-05-19 记录。
 适用范围：当前项目在 GAS 复制边界、属性复制回调、统一战斗上下文、`StateTree` 事件注入边界这些已经锁定的框架事实。  
-不适用范围：尚未接入工程的 `SmartObject` 具体落地方案、敌人 AI 运行时状态真相。
+不适用范围：NPC 自主派工、敌人 AI 运行时状态真相。
 
 ## 1. Ability 的 `ReplicationPolicy` 只决定实例复制策略
 
@@ -130,21 +130,9 @@ aliases:
 2. `StateTreeAI` 那个独立知识包继续记录敌人 AI 的运行时状态真相、消费链和排查顺序
 3. 不因为都带 `StateTree` 就把两类内容重新混回一个包
 
-## 14. `SmartObject` 当前不能写成已接入框架
+## 14. 智能对象负责普通工作台的操作位
 
-已经锁定：
-
-1. `.uproject` 没有启用 `SmartObjects` / `GameplayBehaviorSmartObjects`
-2. `Build.cs` 没有 `SmartObjectsModule`
-3. 当前源码和内容资产里也没有正式接线
-
-因此这轮只能把 `SmartObject` 写成：
-
-- 已被认真研究过的候选框架
-
-不能写成：
-
-- 当前项目已落地运行的一部分
+[普通工作台](../../../Source/AegisOdyssey/Crafting/AOWorkbench.cpp)让玩家和 AI 共用一个智能对象操作位。角色停工释放位置，工作台保留订单。具体接线依据见[工作台与 StateTree 的边界](STATETREE_EVENTS_AND_SMARTOBJECT_BOUNDARY.md#6-普通工作台的智能对象操作位)。
 
 ## 15. `WeaponInstance` 是武器运行时表现路由的统一出口
 

@@ -11,10 +11,10 @@ struct FSTT_CalculatePlanarDirectionInstanceData
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, Category = "Input", meta = (ToolTip = "可选的起点 Actor。不绑定时会自动回退到 StateTree Owner；如果 Owner 是 AIController，则会继续取它控制的 Pawn。"))
+	UPROPERTY(EditAnywhere, Category = "Input", meta = (Optional, ToolTip = "可选的起点 Actor。不绑定时会自动回退到 StateTree Owner；如果 Owner 是 AIController，则会继续取它控制的 Pawn。"))
 	TObjectPtr<AActor> SourceActor = nullptr;
 
-	UPROPERTY(EditAnywhere, Category = "Input", meta = (ToolTip = "当你不想依赖 Actor 位置时，可以直接填写起点坐标。只有在 bUseSourceActorLocation 为 false 时才会真正使用它。"))
+	UPROPERTY(EditAnywhere, Category = "Input", meta = (Optional, ToolTip = "当你不想依赖 Actor 位置时，可以直接填写起点坐标。只有在 bUseSourceActorLocation 为 false 时才会真正使用它。"))
 	FVector SourceLocation = FVector::ZeroVector;
 
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "true 表示优先使用 SourceActor 的位置做起点；false 表示直接使用 SourceLocation。"))
@@ -25,6 +25,14 @@ struct FSTT_CalculatePlanarDirectionInstanceData
 
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "是否忽略 Z，只计算平面方向。true 时更适合地面走位、闪避、翻滚；false 时会保留上下高度差。"))
 	bool bProjectToPlane = true;
+
+	// 方向以目标点为威胁来源时，选择背离该点。闪避状态可复用同一动作方向入口。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	bool bMoveAwayFromTarget = false;
+
+	// 地面闪避需要的连续净空，单位厘米。零沿用直退；正值允许绕开障碍。行为在请求动作前沿候选方向探测，避开导航边缘和障碍。
+	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", Units = "cm"))
+	float EscapeProbeDistance = 0.0f;
 
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "是否把结果归一化成单位方向向量。true 时 CalculatedDirection 的长度通常接近 1，只保留方向；false 时会保留原始距离长度。"))
 	bool bNormalizeDirection = true;
@@ -59,8 +67,11 @@ struct AEGISODYSSEY_API FSTT_CalculatePlanarDirection : public FStateTreeTaskCom
 		return FInstanceDataType::StaticStruct();
 	}
 
-	// 计算从起点指向目标点的方向，并把结果缓存到决策组件，供后续动作或技能消费。
+	// 根据配置计算朝向或远离目标点的方向，并把有效结果交给决策组件供后续动作消费。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+
+	// 为这次闪避查找当前可走的世界方向，首次按键与重试均重新核对净空。
+	static bool FindEscapeDirection(ACharacter* Character, float ProbeDistance, FVector& Direction);
 
 private:
 	AActor* ResolveSourceActor(const FStateTreeExecutionContext& Context, const FInstanceDataType& InstanceData) const;

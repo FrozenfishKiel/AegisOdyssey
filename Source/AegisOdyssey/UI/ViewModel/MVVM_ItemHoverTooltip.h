@@ -19,9 +19,15 @@ public:
 
 	UMVVM_ItemHoverTooltip(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
-	// 用当前悬浮条目的 Definition 与屏幕位置刷新 Tooltip。
-	// SourceToken 只用于本地生命周期管理，避免旧条目的 Hide 请求把新 Tooltip 误关掉。
-	void ShowTooltip(const UAOInventoryItemDefinition* ItemDefinition, const FVector2D& InScreenSpacePosition, const UObject* SourceToken);
+	// 发布当前物品、位置与操作提示。旧来源离开不会收回新卡片。
+	void ShowTooltip(const UAOInventoryItemDefinition* ItemDefinition, const FVector2D& InScreenSpacePosition,
+		const UObject* SourceToken, bool bInHasContextActions = false, float InSourceWidth = 0.f);
+
+	// 返回来源在布局中的宽度，定位时让整行配方或物品格保持可见。
+	float GetSourceWidth() const { return SourceWidth; }
+
+	// 返回这次悬停是否有右键菜单，点击时仍须按最新物品状态重新判定。
+	bool HasContextActions() const { return bHasContextActions; }
 
 	// 只有当前活动来源自己离开时，才允许关闭 Tooltip。
 	void HideTooltip(const UObject* SourceToken);
@@ -63,12 +69,19 @@ private:
 	void SetHasValidItemIcon(bool bInHasValidItemIcon);
 	void SetTooltipVisible(bool bInTooltipVisible);
 	void SetScreenSpacePosition(const FVector2D& InScreenSpacePosition);
+	// 清空物品、位置和操作提示，供下一次悬停复用。
 	void ResetDisplay();
 
 private:
 	// 当前活动 Tooltip 的本地来源标识。
 	// 只用来判断 Hide 请求是不是来自当前真正悬浮着的那个条目。
 	TWeakObjectPtr<const UObject> ActiveSourceToken;
+
+	// 当前来源是否提供右键操作。显示和清空快照时写入，悬停卡据此收放底栏。
+	bool bHasContextActions = false;
+
+	// 悬停条目的布局宽度。进入时记录，收起时清零，卡片据此避开不同宽度的来源。
+	float SourceWidth = 0.f;
 
 	UPROPERTY(BlueprintReadOnly, FieldNotify, Getter = GetItemDisplayName, Category = "AO|Item Tooltip",
 		meta = (AllowPrivateAccess = "true"))

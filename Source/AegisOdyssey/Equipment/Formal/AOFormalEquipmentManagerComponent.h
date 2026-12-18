@@ -7,6 +7,9 @@
 #include "Components/GameFrameworkInitStateInterface.h"
 #include "AOFormalEquipmentManagerComponent.generated.h"
 
+class UAOInventoryItemInstance;
+class UAOInventoryComponent;
+struct FAOInventoryEntry;
 class UAOFormalEquipmentInstance;
 class UAOFormalEquipmentSlotInventoryComponent;
 class UAOAbilitySystem;
@@ -49,14 +52,7 @@ class AEGISODYSSEY_API UAOFormalEquipmentManagerComponent : public UAOInventoryM
 	GENERATED_BODY()
 
 public:
-	// 正式装备运行时真相组件。
-	//
-	// 它负责三件事：
-	// 1. 维护五个正式装备槽当前各自装备了哪件正式装备实例；
-	// 2. 在装备投影变化时，为对应槽位授予 / 回收 Definition.AbilitySetsToGrant；
-	// 3. 提供“某件库存物品能不能进入某个正式槽”的统一运行时判断。
-	//
-	// 它不负责 UI 显示，也不负责武器激活态管理。
+	// 正式穿戴功能的初始化标识。装备槽库存据此等待管理器就绪，再同步穿戴实例、能力和外观。
 	static const FName NAME_ActorFeatureName;
 
 	UAOFormalEquipmentManagerComponent(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
@@ -68,7 +64,7 @@ public:
 		return Actor ? Actor->FindComponentByClass<UAOFormalEquipmentManagerComponent>() : nullptr;
 	}
 
-	virtual void OnItemUse(FAOInventoryEntry& TargetItem) override;
+	bool EquipInMatchingSlot(UAOFormalEquipmentInstance& Item);
 
 	UFUNCTION(BlueprintPure, Category = "FormalEquipment")
 	bool IsValidFormalSlotIndex(int32 SlotIndex) const;
@@ -92,22 +88,20 @@ public:
 	bool RequestUnequipFormalSlot(int32 SlotIndex);
 	bool UnequipFormalSlot(int32 SlotIndex);
 
-	// 把正式装备槽库存投影重新翻译回运行时真相。
-	// 只要投影槽位内容发生变化，这里就负责同步 EquippedInstance 与对应的 AbilitySet 授予句柄。
+	/** 按已提交的库存快照更新穿戴实例、装备实体和能力授予。重复通知不重建外观。 */
 	void SyncFormalEquipmentFromInventoryProjection(const TArray<FAOInventoryEntry>& Slots);
 
 	const TArray<FAOFormalEquipmentSlotEntry>& GetFormalEquipmentSlots() const { return FormalEquipmentSlots; }
 
 protected:
 	virtual void BeginPlay() override;
+	/** 角色退出时释放仍在身上的装备及其授予，不向背包发起交换。 */
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void OnRegister() override;
 	virtual void GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
 	virtual void OnActorInitStateChanged(const FActorInitStateChangedParams& Params) override;
 	virtual void HandleChangeInitState(UGameFrameworkComponentManager* Manager, FGameplayTag CurrentState, FGameplayTag DesiredState) override;
 	virtual void CheckDefaultInitialization() override;
-
-	UFUNCTION()
-	void OnRep_FormalEquipmentSlots();
 
 	UFUNCTION(Server, Reliable)
 	void ServerRequestEquipInventoryItemToSlot(UAOInventoryItemInstance* InventoryItemInstance, int32 SlotIndex);
@@ -118,11 +112,12 @@ protected:
 private:
 	void InitializeFormalSlots();
 	UAOAbilitySystem* GetAbilitySystemComponent() const;
-	bool ApplyAbilitySetsForSlot(FAOFormalEquipmentSlotEntry& SlotEntry);
-	void RemoveAbilitySetsForSlot(FAOFormalEquipmentSlotEntry& SlotEntry);
+	/** 结束该槽的穿戴，收回该件的能力和场景实体，清空本次穿戴记录。 */
+	void ReleaseSlot(FAOFormalEquipmentSlotEntry& SlotEntry);
 	const UAOFormalEquipmentInstance* ResolveFormalEquipmentInstance(const UAOInventoryItemInstance* InventoryItemInstance) const;
 	UAOInventoryComponent* FindOwningInventoryContainingItem(const UAOInventoryItemInstance* InventoryItemInstance) const;
 
-	UPROPERTY(ReplicatedUsing = OnRep_FormalEquipmentSlots)
+	/** 角色当前的穿戴状态。服务端在库存交换后写入，客户端读取复制结果，外观由装备实例持有。 */
+	UPROPERTY(Replicated)
 	TArray<FAOFormalEquipmentSlotEntry> FormalEquipmentSlots;
 };

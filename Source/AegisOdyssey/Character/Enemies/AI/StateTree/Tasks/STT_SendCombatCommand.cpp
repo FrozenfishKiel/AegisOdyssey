@@ -5,6 +5,10 @@
 #include "AegisOdyssey/Character/AOExtPawnComponent.h"
 #include "AegisOdyssey/Character/AOHeroComponent.h"
 #include "AIController.h"
+#include "GameFramework/Character.h"
+#include "STT_CalculatePlanarDirection.h"
+#include "AegisOdyssey/AOGameplayTags.h"
+#include "AegisOdyssey/Character/Enemies/AI/Decision/AOAIDecisionComponent.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
@@ -13,9 +17,11 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STT_SendCombatCommand)
 
+// 重置本次输入状态，按等待方式采集能力句柄，再通过共享入口发送输入。
 EStateTreeRunStatus FSTT_SendCombatCommand::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	InstanceData.RemainingRollPresses = 0;
 	InstanceData.bCommandSent = false;
 	InstanceData.bTimedOut = false;
 	InstanceData.bObservedAbilityActivation = false;
@@ -40,6 +46,31 @@ EStateTreeRunStatus FSTT_SendCombatCommand::EnterState(FStateTreeExecutionContex
 		return EStateTreeRunStatus::Failed;
 	}
 
+	if (InstanceData.InputTag == AOGameplayTags::Input_Roll && InstanceData.InputType != EInputType::Release)
+	{
+		const auto* Decision = UAOAIDecisionComponent::FindAIDecisionComponent(CommandTarget);
+		if (Decision && Decision->GetIntentRuntimeStates().Contains(AOGameplayTags::AI_Intent_Roll)
+			&& (!Decision->CanPressRoll(InstanceData.EnterWorldTimeSeconds) || !Decision->MatchesCurrentDecisionTag(AOGameplayTags::AI_Intent_Roll)))
+		{
+			return EStateTreeRunStatus::Failed;
+		}
+		if (Decision && Decision->GetCombatFacts().EscapeAttacker)
+		{
+			InstanceData.RemainingRollPresses = FMath::Clamp(InstanceData.RollRetryCount, 0, 8);
+			InstanceData.NextRollPress = InstanceData.EnterWorldTimeSeconds + FMath::Max(0.05f, InstanceData.RollRetryInterval);
+		}
+	}
+	// 旧的普攻意图可能仍在排队。到了真正按键时已经看见武器压近，就把这次出手机会交回决策。
+	if (InstanceData.InputTag == AOGameplayTags::Input_LightAttack && InstanceData.InputType != EInputType::Release)
+	{
+		const UAOAIDecisionComponent* Decision = UAOAIDecisionComponent::FindAIDecisionComponent(CommandTarget);
+		if (Decision && Decision->GetCombatFacts().WeaponThreat.ContactSeconds >= 0.0f)
+		{
+			UE_LOG(LogStateTree, Verbose, TEXT("Light attack withheld on approaching weapon: %s"), *CommandTarget->GetName());
+			return EStateTreeRunStatus::Failed;
+		}
+	}
+
 	// 只有真的要观察“能力激活/结束状态”的等待模式，才需要依赖 ASC。
 	// 新增的 WaitFixedDuration 是给技能输入窗口用的，
 	// 它只关心命令是否发出，不应该因为观察不到能力生命周期就失败。
@@ -59,7 +90,7 @@ EStateTreeRunStatus FSTT_SendCombatCommand::EnterState(FStateTreeExecutionContex
 			return EStateTreeRunStatus::Failed;
 		}
 
-		GatherMatchingAbilitySpecHandles(*InstanceData.AbilitySystemComponent, InstanceData.InputTag, InstanceData.MatchingAbilitySpecHandles, InstanceData.ActiveAbilitySpecHandlesBeforeCommand);
+		GatherMatchingAbilitySpecHandles(*InstanceData.AbilitySystemComponent, InstanceData);
 		if (InstanceData.MatchingAbilitySpecHandles.IsEmpty())
 		{
 			if (InstanceData.WaitMode == ESTTCommandWaitMode::WaitForCompletionIfActivated)
@@ -91,6 +122,10 @@ EStateTreeRunStatus FSTT_SendCombatCommand::EnterState(FStateTreeExecutionContex
 		static_cast<int32>(InstanceData.InputType.GetValue()),
 		*GetNameSafe(CommandTarget));
 
+	if (InstanceData.RemainingRollPresses > 0)
+	{
+		return EStateTreeRunStatus::Running;
+	}
 	if (InstanceData.WaitMode == ESTTCommandWaitMode::None)
 	{
 		return EStateTreeRunStatus::Succeeded;
@@ -122,9 +157,38 @@ EStateTreeRunStatus FSTT_SendCombatCommand::EnterState(FStateTreeExecutionContex
 	return EStateTreeRunStatus::Running;
 }
 
+// 普通输入沿原等待模式观察能力。受压闪避在有限时间内重新按键，每次复核来袭、动作是否已启动和退路。
 EStateTreeRunStatus FSTT_SendCombatCommand::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	if (InstanceData.RemainingRollPresses > 0)
+	{
+		auto* Character = Cast<ACharacter>(ResolveCommandTarget(Context));
+		auto* Decision = UAOAIDecisionComponent::FindAIDecisionComponent(Character);
+		const float Now = GetCurrentWorldTimeSeconds(Context);
+		if (!Decision || !Decision->GetCombatFacts().EscapeAttacker || !Decision->CanPressRoll(Now)
+			|| !Decision->MatchesCurrentDecisionTag(AOGameplayTags::AI_Intent_Roll))
+		{
+			return EStateTreeRunStatus::Succeeded;
+		}
+		if (Now < InstanceData.NextRollPress)
+		{
+			return EStateTreeRunStatus::Running;
+		}
+		FVector Direction;
+		if (!Decision->GetPendingActionDirection(Direction) ||
+			!FSTT_CalculatePlanarDirection::FindEscapeDirection(Character, Decision->GetPendingEscapeProbeDistance(), Direction))
+		{
+			Decision->ClearPendingActionDirection();
+			return EStateTreeRunStatus::Failed;
+		}
+		Decision->SetPendingActionDirection(Direction, Decision->GetPendingEscapeProbeDistance());
+		InstanceData.NextRollPress = Now + FMath::Max(0.05f, InstanceData.RollRetryInterval);
+		--InstanceData.RemainingRollPresses;
+		SendCombatCommand(Character, InstanceData.InputTag, InstanceData.InputType);
+		UE_LOG(LogStateTree, Log, TEXT("[EscapeRoll] %s retry remaining=%d"), *Character->GetName(), InstanceData.RemainingRollPresses);
+		return InstanceData.RemainingRollPresses ? EStateTreeRunStatus::Running : EStateTreeRunStatus::Succeeded;
+	}
 	if (InstanceData.WaitMode == ESTTCommandWaitMode::None)
 	{
 		return EStateTreeRunStatus::Succeeded;
@@ -223,6 +287,16 @@ EStateTreeRunStatus FSTT_SendCombatCommand::Tick(FStateTreeExecutionContext& Con
 	return EStateTreeRunStatus::Running;
 }
 
+// 配置了释放时，正常完成和被打断都会向当前角色的共享输入入口释放已发送的按键请求。
+void FSTT_SendCombatCommand::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	const FInstanceDataType& Data = Context.GetInstanceData(*this);
+	if (Data.bReleaseInputOnExit && Data.bCommandSent && Data.InputType != EInputType::Release)
+	{
+		SendCombatCommand(ResolveCommandTarget(Context), Data.InputTag, EInputType::Release);
+	}
+}
+
 AActor* FSTT_SendCombatCommand::ResolveCommandTarget(const FStateTreeExecutionContext& Context) const
 {
 	AActor* OwnerActor = Cast<AActor>(Context.GetOwner());
@@ -307,15 +381,9 @@ UAbilitySystemComponent* FSTT_SendCombatCommand::ResolveAbilitySystemComponent(A
 	return CommandTarget ? UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(CommandTarget) : nullptr;
 }
 
-void FSTT_SendCombatCommand::GatherMatchingAbilitySpecHandles(const UAbilitySystemComponent& AbilitySystemComponent, const FGameplayTag& InputTag, TArray<FGameplayAbilitySpecHandle>& OutMatchingHandles, TArray<FGameplayAbilitySpecHandle>& OutActiveHandles) const
+// 记录符合配置的能力，以及命令送出前就已激活的子集，供后续判断是否实际启动了新动作。
+void FSTT_SendCombatCommand::GatherMatchingAbilitySpecHandles(const UAbilitySystemComponent& AbilitySystemComponent, FInstanceDataType& Data) const
 {
-	OutMatchingHandles.Reset();
-	OutActiveHandles.Reset();
-
-	// 这里同时记录两类信息：
-	// 1. 哪些 Spec 命中了这个 InputTag；
-	// 2. 在发送命令之前，这些命中的 Spec 里有哪些本来就已经在激活。
-	// 后面正是靠这两份信息来判断“这次是否真的新激活出一个能力”。
 	for (const FGameplayAbilitySpec& AbilitySpec : AbilitySystemComponent.GetActivatableAbilities())
 	{
 		if (AbilitySpec.Ability == nullptr)
@@ -323,15 +391,18 @@ void FSTT_SendCombatCommand::GatherMatchingAbilitySpecHandles(const UAbilitySyst
 			continue;
 		}
 
-		if (!AbilitySpec.GetDynamicSpecSourceTags().HasTagExact(InputTag))
+		const bool bMatches = Data.AbilityClassToObserve
+			? AbilitySpec.Ability->IsA(Data.AbilityClassToObserve)
+			: AbilitySpec.GetDynamicSpecSourceTags().HasTagExact(Data.InputTag);
+		if (!bMatches)
 		{
 			continue;
 		}
 
-		OutMatchingHandles.Add(AbilitySpec.Handle);
+		Data.MatchingAbilitySpecHandles.Add(AbilitySpec.Handle);
 		if (AbilitySpec.IsActive())
 		{
-			OutActiveHandles.Add(AbilitySpec.Handle);
+			Data.ActiveAbilitySpecHandlesBeforeCommand.Add(AbilitySpec.Handle);
 		}
 	}
 }

@@ -1,6 +1,11 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "AOInteractionSessionComponent.h"
+#include "AegisOdyssey/Crafting/AOWorkbench.h"
+#include "AegisOdyssey/Interaction/AOInteractionComponent.h"
+#include "AegisOdyssey/Interaction/InteractionOption.h"
+#include "GameFramework/PlayerController.h"
+#include "Engine/World.h"
 
 #include "AegisOdyssey/Inventory/AOInventoryComponent.h"
 #include "AegisOdyssey/Interaction/Session/AOInteractionSessionModel.h"
@@ -24,7 +29,80 @@ void UAOInteractionSessionComponent::TickComponent(float DeltaTime, ELevelTick T
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
+	if (CurrentSessionModel && CurrentSessionModel->GetClass() == UAOInteractionSessionModel::StaticClass() && GetOwner()->HasAuthority())
+	{
+		const AAOWorkbench* Bench = Cast<AAOWorkbench>(GetCurrentInteractableActor());
+		const APlayerController* Controller = Cast<APlayerController>(GetOwner());
+		if (!IsValid(Bench) || !Controller || !Bench->CanUse(Controller->GetPawn()))
+		{
+			CloseCurrentSession();
+		}
+	}
 	FlushPendingCurrentInteractableMutationsIfReady();
+}
+
+bool UAOInteractionSessionComponent::OpenContainerFor(const APawn* Viewer, UAOInventoryComponent* Inventory,
+	const FInteractionOption& Option)
+{
+	// 只接受同一世界内的服务端请求。库存所属对象就是观察目标，不能另外传一个不匹配的目标。
+	const auto* Player = IsValid(Viewer) ? Cast<APlayerController>(Viewer->GetController()) : nullptr;
+	AActor* Target = IsValid(Inventory) ? Inventory->GetOwner() : nullptr;
+	if (!Player || !Player->HasAuthority() || !IsValid(Target) || !Target->HasAuthority() ||
+		Target->IsActorBeingDestroyed() || Target->GetWorld() != Viewer->GetWorld()) return false;
+
+	// 查看者的会话组件持有面板和观察模型。先确定面板可用，避免加载失败时提前关闭原会话。
+	auto* Session = Player->FindComponentByClass<UAOInteractionSessionComponent>();
+	if (!Session) return false;
+	UClass* Panel = Option.InteractionWidgetClass.LoadSynchronous();
+	if (!Panel) return false;
+	auto* Model = NewObject<UAOContainerInteractionSessionModel>(Session);
+	Model->InitializeContainerSession(Target, Inventory);
+	Model->SetSessionWidgetClass(Panel);
+	Session->StartSession(Model);
+	return true;
+}
+
+void UAOInteractionSessionComponent::OpenWorkbench(AAOWorkbench* Workbench)
+{
+	const APlayerController* Controller = Cast<APlayerController>(GetOwner());
+	// 这里只建立浏览会话，菜单缺失时不阻塞 AI 的生产能力，关菜单也不终止工作。
+	if (!Controller || !Controller->HasAuthority() || !IsValid(Workbench) || !Workbench->MenuClass ||
+		!Workbench->CanUse(Controller->GetPawn()) || GetCurrentInteractableActor() == Workbench)
+	{
+		return;
+	}
+	auto* Session = NewObject<UAOInteractionSessionModel>(this);
+	Session->SetInteractableActor(Workbench);
+	Session->SetSessionWidgetClass(Workbench->MenuClass);
+	StartSession(Session);
+}
+
+bool UAOInteractionSessionComponent::CanAccessInventory(const UAOInventoryComponent* Inventory) const
+{
+	// 目标和库存必须同时属于当前会话。失去控制、切换对象或目标销毁后，旧菜单不能操作原库存。
+	const auto* Controller = Cast<APlayerController>(GetOwner());
+	const APawn* Viewer = Controller ? Controller->GetPawn() : nullptr;
+	const AActor* Target = GetCurrentInteractableActor();
+	if (!IsValid(Viewer) || !IsValid(Target) || Target->IsActorBeingDestroyed() ||
+		!IsValid(Inventory) || Inventory->GetOwner() != Target) return false;
+
+	// 外部容器可能是另一个角色，所见背包、装备等由会话登记。设施的浏览会话另由设施判断距离和使用资格。
+	if (const auto* Container = GetCurrentContainerSessionModel())
+	{
+		return Container->IsObservedTargetInventoryComponent(Inventory) && UAOInteractionComponent::IsWithinReach(*Viewer, *Target);
+	}
+	const auto* Station = Cast<AAOWorkbench>(Target);
+	return Station && (Inventory == Station->GetInputInventory() || Inventory == Station->GetOutputInventory()) &&
+		Station->CanUse(Viewer);
+}
+
+void UAOInteractionSessionComponent::ServerDropInventoryItems_Implementation(UAOInventoryComponent* Source,
+	const TArray<FAOInventoryDropSlot>& Slots)
+{
+	// 不接收客户端指定的操作者或落点。来源库存沿用与本人库存相同的授权、预留、生成和整批提交。
+	const auto* Controller = Cast<APlayerController>(GetOwner());
+	if (Controller && Controller->HasAuthority() && IsValid(Source))
+		Source->DropItemsOnAuthority(Controller->GetPawn(), Slots);
 }
 
 void UAOInteractionSessionComponent::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
@@ -67,6 +145,30 @@ void UAOInteractionSessionComponent::CloseCurrentSession()
 	UpdateReplicatedStateFromCurrentSession();
 	ForceSessionReplicationUpdate();
 	OnCurrentSessionChanged.Broadcast(CurrentSessionModel);
+}
+
+void UAOInteractionSessionComponent::CloseSessionsForActor(AActor* Target)
+{
+	// 目标进入销毁流程时，只有服务器能撤销会话。先收集弱引用，避免关闭回调影响控制器遍历。
+	if (!Target || !Target->HasAuthority() || !Target->GetWorld()) return;
+	TArray<TWeakObjectPtr<UAOInteractionSessionComponent>, TInlineAllocator<2>> Sessions;
+	for (auto It = Target->GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		APlayerController* PC = It->Get();
+		auto* Session = PC ? PC->FindComponentByClass<UAOInteractionSessionComponent>() : nullptr;
+		if (Session && Session->GetCurrentInteractableActor() == Target)
+		{
+			Sessions.Add(Session);
+		}
+	}
+	// 前一个回调可能切换了其他人的对象。只结束仍指向原目标的会话，复用正常关闭流程清空待处理请求。
+	for (const auto& Session : Sessions)
+	{
+		if (Session.IsValid() && Session->GetCurrentInteractableActor() == Target)
+		{
+			Session->CloseCurrentSession();
+		}
+	}
 }
 
 void UAOInteractionSessionComponent::RequestCloseCurrentSession()
@@ -262,11 +364,14 @@ void UAOInteractionSessionComponent::UpdateReplicatedStateFromCurrentSession()
 {
 	ReplicatedSessionState = FAOReplicatedInteractionSessionState();
 
-	if (UAOContainerInteractionSessionModel* ContainerSession = Cast<UAOContainerInteractionSessionModel>(CurrentSessionModel))
+	if (CurrentSessionModel)
 	{
 		ReplicatedSessionState.bHasActiveSession = true;
-		ReplicatedSessionState.InteractableActor = ContainerSession->GetInteractableActor();
+		ReplicatedSessionState.InteractableActor = CurrentSessionModel->GetInteractableActor();
 		ReplicatedSessionState.SessionWidgetClass = CurrentSessionModel->GetSessionWidgetClass();
+	}
+	if (UAOContainerInteractionSessionModel* ContainerSession = Cast<UAOContainerInteractionSessionModel>(CurrentSessionModel))
+	{
 		ReplicatedSessionState.ContainerInventory = ContainerSession->GetCurrentContainerInventory();
 		ReplicatedSessionState.ContainerSlots = ContainerSession->GetObservedContainerSlots();
 	}
@@ -297,6 +402,20 @@ void UAOInteractionSessionComponent::RebuildClientSessionFromReplicatedState()
 		return;
 	}
 
+	if (Cast<AAOWorkbench>(ReplicatedSessionState.InteractableActor))
+	{
+		ResetCurrentSessionModel();
+		CurrentSessionModel = NewObject<UAOInteractionSessionModel>(this);
+		CurrentSessionModel->SetInteractableActor(ReplicatedSessionState.InteractableActor);
+		CurrentSessionModel->SetSessionWidgetClass(ReplicatedSessionState.SessionWidgetClass);
+		CurrentSessionModel->ActivateSession(this);
+		OnCurrentSessionChanged.Broadcast(CurrentSessionModel);
+		return;
+	}
+	if (CurrentSessionModel && !GetCurrentContainerSessionModel())
+	{
+		ResetCurrentSessionModel();
+	}
 	UAOContainerInteractionSessionModel* ContainerSession = GetCurrentSessionModelAs<UAOContainerInteractionSessionModel>();
 	const bool bCreatedNewSession = (ContainerSession == nullptr);
 	AActor* PreviousInteractableActor = ContainerSession != nullptr ? ContainerSession->GetInteractableActor() : nullptr;
@@ -375,6 +494,7 @@ void UAOInteractionSessionComponent::SetCurrentInteractableOwner(AActor* NewOwne
 
 	if (AActor* Interactable = GetCurrentInteractableActor())
 	{
+		if (Interactable->IsA<AAOWorkbench>()) return;
 		if (Interactable->GetOwner() != NewOwnerActor)
 		{
 			Interactable->SetOwner(NewOwnerActor);

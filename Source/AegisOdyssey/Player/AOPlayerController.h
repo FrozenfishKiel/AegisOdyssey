@@ -8,6 +8,7 @@
 #include "AOPlayerController.generated.h"
 
 class UAOInteractionSessionComponent;
+class UAOMapMarkerComponent;
 class UAOLocalTargetHealthBarObserverComponent;
 
 // 项目自定义的玩家控制器。
@@ -18,6 +19,7 @@ class AEGISODYSSEY_API AAOPlayerController : public ACommonPlayerController
 	GENERATED_BODY()
 
 public:
+	// 为每个玩家建立独立的会话、标点簿、队伍和本地目标观察入口。
 	AAOPlayerController(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
 	// 制造系统现阶段保留的最小调试入口。
@@ -33,10 +35,16 @@ public:
 	UFUNCTION(Exec)
 	void DebugOpenCharacterInventory(FString TargetActorNameOrPath = TEXT(""));
 
+	// 先让当前选择列表处理共用按键，只有未被接管的输入才进入角色的常规绑定。
+	virtual bool InputKey(const FInputKeyEventArgs& Params) override;
+
+	// 当前本地列表的优先选择入口。交互能力显示列表时绑定，返回 true 表示这次输入已经有了归属。
+	TDelegate<bool(const AAOPlayerController&, FKey)> TryHandleSelectionInput;
+
 	// 在控制器输入后处理中驱动 ASC 的输入消费流程。
 	virtual void PostProcessInput(const float DeltaTime, const bool bGamePaused) override;
 
-	// 把本地客户端发起的一次统一交互请求转发到服务端权威执行。
+	// 兼容历史单项即时交互。多项选择和长按由角色交互组件按操作标识发起。
 	UFUNCTION(Server, Reliable)
 	void Server_ExecuteInteractionRequest(AActor* TargetActor, FName TargetComponentName, int32 OptionIndex);
 
@@ -63,6 +71,10 @@ public:
 	UAOLocalTargetHealthBarObserverComponent* GetLocalTargetHealthBarObserverComponent() const { return LocalTargetHealthBarObserverComponent; }
 
 protected:
+	// 当前玩家本局的标点簿。控制器持有它，地图和后续工作系统通过同一个组件查询地点。
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="AO|Map")
+	TObjectPtr<UAOMapMarkerComponent> MapMarkers;
+
 	// 玩家当前交互会话的承载组件。
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AO|Interaction")
 	TObjectPtr<UAOInteractionSessionComponent> InteractionSessionComponent = nullptr;
@@ -73,6 +85,10 @@ protected:
 	TObjectPtr<UAOLocalTargetHealthBarObserverComponent> LocalTargetHealthBarObserverComponent = nullptr;
 
 private:
+	// 列表接管后还没松开的按键。控制器配对按下和松开，列表中途消失也不把剩余事件交给角色。
+	TArray<FKey> CapturedSelectionKeys;
+
 	bool TryExecuteGiveItemOnAuthority(int32 ItemId, int32 Count, const FString& TargetActorNameOrPath, FString& OutResultMessage);
+	// 解析调试命令的目标和默认操作，沿用容器会话入口并返回执行结果。
 	bool TryExecuteDebugOpenCharacterInventoryOnAuthority(const FString& TargetActorNameOrPath, FString& OutResultMessage);
 };

@@ -12,7 +12,7 @@ aliases:
 
 # GameplayFramework 已知边界与历史偏差
 
-更新时间：2026-05-19  
+更新时间：2026-12-17 复核工作台操作位，其余章节沿用 2026-05-19 记录。
 适用范围：当前 `GameplayFramework` 这一轮深提炼里已经识别出的历史误判点、混层风险和后续整理边界。  
 不适用范围：完整 GameplayFramework bug 清单。
 
@@ -85,7 +85,7 @@ aliases:
 
 1. 更完整的 Ability 输入层与 ActivationPolicy 体系
 2. 如果后续出现更多自定义 `GameplayEffectContext` 用法，是否需要单独整理“上下文字段治理规则”
-3. 如果未来真的引入 `SmartObject`，还需要单独整理正式的项目接线文档
+3. 智能对象的当前接线仅覆盖普通工作台操作位
 4. 如果后续出现更多 StateTree 事件消费节点，还需要单独整理 C++ 侧消费地图
 
 ## 5. 当前新增识别出的两个高风险误判点
@@ -100,18 +100,9 @@ aliases:
 2. 事件 Tag 走的是 `FStateTreeEvent.Tag`
 3. 构造函数里接收 `InInputTag`，但没有把它落成成员
 
-### 5.2 不要把 `SmartObject` 历史研究稿写成“项目已正式接入”
+### 5.2 普通工作台接入操作位后，NPC 会自行找工作吗？
 
-当前不能这样写。
-
-已确认当前事实：
-
-1. 插件未启用
-2. 模块未引入
-3. 源码未接线
-4. 内容资产未建
-
-因此它当前最多只能被当成“后续候选接线方案”。
+本次只接入了已到达角色的操作和交接。NPC 自主选工、移动和任务编排未在本次接入。核对[当前接线及依据](STATETREE_EVENTS_AND_SMARTOBJECT_BOUNDARY.md#6-普通工作台的智能对象操作位)与[设施验收](../BuildingSystem/SMART_OBJECTS_AND_WORKSTATIONS.md)。
 
 ## 6. 当前整理规则
 

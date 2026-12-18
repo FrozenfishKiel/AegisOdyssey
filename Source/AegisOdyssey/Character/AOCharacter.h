@@ -40,6 +40,7 @@ class AEGISODYSSEY_API AAOCharacter : public AModularCharacter,public IAbilitySy
 	GENERATED_BODY()
 public:
 	static const FName NAME_AOAbilityReady;
+	// 构建玩家与 AI 共用的角色组件，包括负责合成步态上限的移动组件。
 	AAOCharacter(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 	UFUNCTION(BlueprintCallable)
 	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
@@ -57,15 +58,36 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AOCharacter")
 	UMotionWarpingComponent* GetMotionWarpingComponent() const { return MotionWarpingComponent; }
 
+	// 选择步态时读取能力的走路请求。远端玩家也采用其同步过来的输入选择。
+	UFUNCTION(BlueprintPure, Category = "AO|Movement")
+	bool ShouldUseSharedWalkGait() const;
+
+	// 应用角色蓝图已选定的走路速度，并在玩家主动切换走路档时同步输入选择。
+	UFUNCTION(BlueprintCallable, Category = "AO|Movement")
+	void ApplyWalkGaitSpeed(double AuthoredSpeed, bool bWalking);
+
+	// 提供当前交互者能看到的库存操作，兼容只有打开入口的已有蓝图。
 	virtual void GatherInteractionOptions(FInteractionOptionBuilder& OptionBuilder) override;
+	// 在服务端核对查看者身份和库存操作标识。
 	virtual bool CanExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData) const override;
+	// 根据本角色的查看资格和操作配置，请求查看者的会话组件打开本角色背包。
 	virtual bool ExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData) override;
 	virtual UAOInventoryComponent* GetInventoryComponent() override;
 	const UAOInventoryComponent* GetInventoryComponent() const;
 
+	// 判断本角色能否作为外部库存目标，活着的玩家或敌人不开放背包。
 	bool CanOpenInventoryAsContainer() const;
+	// 调试查看背包时，返回第一个配置了可加载面板的库存操作，找不到则返回空。
 	const FInteractionOption* GetDefaultInventoryInteractionOption() const;
 private:
+	// 玩家主动选择的走路档。拥有者从本地输入更新，服务端和模拟代理用同步值。
+	UPROPERTY(Replicated)
+	bool bPlayerWalkRequested = false;
+
+	// 服务端接收拥有者切换步态的请求，再独立计算当前能走多快。
+	UFUNCTION(Server, Reliable)
+	void ServerSetPlayerWalkRequested(bool bRequested);
+
 	UPROPERTY(VisibleAnywhere,BlueprintReadOnly,Category="AOCharacterConfig",meta=(AllowPrivateAccess=true))
 	TObjectPtr<UAOExtPawnComponent> AOExtPawnComp;
 	UPROPERTY(VisibleAnywhere,BlueprintReadOnly,Category="AOCharacterConfig",meta=(AllowPrivateAccess=true))
@@ -116,9 +138,9 @@ private:
 protected:
 	void DisableMovementAndCollision();
 	void HandleStateTreeChange();
+	// 核对访问者和本角色的外部库存资格，查询和执行使用同一结果。
 	bool CanOpenInventoryForInteractor(const APawn* InteractingPawn) const;
 	bool IsDeadForInventoryInteraction() const;
-	const FInteractionOption* FindInventoryInteractionOptionByIndex(int32 InteractionOptionIndex) const;
 protected:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void UnPossessed() override;
@@ -175,6 +197,7 @@ public:
 	
 	virtual const UAOPawnData* GetPawnData() const override {return BotPawnData;}
 protected:
+	// 注册角色属性与主动走路选择的复制范围。
 	virtual void GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
 
 	UFUNCTION()

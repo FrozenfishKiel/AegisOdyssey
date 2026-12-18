@@ -122,6 +122,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "AO|Interaction")
 	void RequestUseInventoryItem(UAOInventoryComponent* SourceInventory, int32 SourceSlotIndex);
 
+	// 按点击时的槽位重建操作列表，只有仍有动作时才显示菜单。
 	UFUNCTION(BlueprintCallable, Category = "AO|Interaction")
 	void RequestOpenInventoryItemContextMenu(
 		UAOInventoryComponent* SourceInventory,
@@ -129,6 +130,7 @@ public:
 		UAOInventoryItemInstance* ItemInstance,
 		const FVector2D& ScreenSpacePosition);
 
+	// 将蓝图提交的配方信息交给共用的物品菜单。
 	UFUNCTION(BlueprintCallable, Category = "AO|Interaction")
 	void RequestOpenCraftingRecipeContextMenu(
 		FName RecipeRowName,
@@ -145,11 +147,15 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AO|Inventory UI")
 	UMVVM_ItemHoverTooltip* GetItemHoverTooltipViewModel() const;
 
+	// 将物品卡或菜单放在来源旁边，根据本次内容尺寸避开玩家视口边缘。
+	static void PositionItemPopup(UUserWidget& Popup, UWidget* Panel, const FVector2D& ScreenPosition, float HorizontalGap);
+
 	virtual TArray<FAOInventoryItemContextAction> BuildInventoryItemContextActions(
 		UAOInventoryComponent* SourceInventory,
 		int32 SourceSlotIndex,
 		UAOInventoryItemInstance* ItemInstance) const;
 
+	// 将本次菜单的动作交给对应系统，返回是否已处理或发出请求。
 	virtual bool ExecuteInventoryItemContextAction(
 		const FAOInventoryItemContextAction& Action,
 		UAOInventoryComponent* SourceInventory,
@@ -197,6 +203,7 @@ protected:
 	TObjectPtr<UAOInventoryItemContextMenuWidget> ActiveContextMenuWidget = nullptr;
 
 private:
+	// 按物品定义和本格实际提供的右键动作显示悬停卡，空格收回自己的提示。
 	void ShowHoverTooltip(const FGeometry& InGeometry);
 	void HideHoverTooltip();
 };

@@ -32,6 +32,7 @@ public:
 protected:
 	void BindInteractionSessionComponent();
 	void RebindContainerSessionModel(UAOContainerInteractionSessionModel* NewContainerSessionModel);
+	// 切换交互对象时同步容器标题与槽位，避免复用面板时显示上一个对象的名称。
 	void HandleOwningSessionChanged(UAOInteractionSessionModel* NewSessionModel);
 	void HandleBoundContainerDataChanged();
 

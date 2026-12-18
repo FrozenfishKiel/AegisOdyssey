@@ -31,6 +31,11 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Harvest", meta = (ClampMin = "0.0", UIMin = "0.0"))
 	float TotalHarvestProgress = 100.0f;
 
+	// When set, PerHit rewards follow progress through the node, even if the player switches tools.
+	// Zero retains the original one roll per non-depleting hit.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Harvest", meta = (ClampMin = "0", ClampMax = "64"))
+	int32 ProgressRewardCount = 0;
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Harvest")
 	FAOHarvestRespawnConfig RespawnConfig;
 

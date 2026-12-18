@@ -7,6 +7,7 @@
 #include "GameplayTagContainer.h"
 #include "AttributeSet.h"
 #include "GameplayEffectTypes.h"
+#include "Engine/EngineTypes.h"
 #include "AegisOdyssey/AOAbilityTypes.h"
 #include "AOCharacterCombatManagerComponent.generated.h"
 
@@ -15,6 +16,9 @@ struct FAttackedInfo;
 class UAbilitySystemComponent;
 class UCharacterMovementComponent;
 class AAOCharacter;
+class AController;
+class UAnimMontage;
+class UCapsuleComponent;
 struct FAOCombatResultMessage;
 
 UENUM()
@@ -61,10 +65,9 @@ struct FAOCombatDefenseConfig
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
 	float ParryHalfAngleDegrees = 55.0f;
 
-	// 部分格挡时的生命伤害倍率。
-	// 例如 0.35 表示这次命中仍然成立，但只吃 35% 的生命伤害。
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
-	float PartialBlockDamageMultiplier = 0.35f;
+	// 格挡后仍承受的生命伤害比例。伤害结算对所有格挡窗口使用此值，保留属性名以兼容已有角色配置。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense", meta = (DisplayName = "Block Damage Multiplier", ClampMin = "0.01", ClampMax = "0.99"))
+	float PartialBlockDamageMultiplier = 0.20f;
 
 	// 正常受击时默认扣除的韧性值。
 	// 当前项目中的 Stamina 语义是韧性条，不是动作体力条。
@@ -82,7 +85,7 @@ struct FAOCombatDefenseConfig
 	float PartialBlockVigorCost = 12.0f;
 
 	// 完全格挡时扣除的体力值。
-	// 完全格挡虽然不掉血，但依然有明确的资源成本。
+	// 动画格挡窗口的成功事件携带这个值，生命减伤由同一命中规则决定。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
 	float FullBlockVigorCost = 8.0f;
 
@@ -90,10 +93,13 @@ struct FAOCombatDefenseConfig
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
 	float ParryVigorCost = 6.0f;
 
-	// 弹反成功后，对进攻方额外施加的韧性伤害。
-	// 这是“弹反强交互性”的关键数值之一。
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
-	float ParryAttackerStaminaDamage = 45.0f;
+	// 被弹反一方比防守方额外付出的体力。战斗结算把它加到防守方的标准消耗上。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense", meta = (ClampMin = "0"))
+	float ParryAttackerExtraVigorCost = 2.0f;
+
+	// 弹反对进攻方造成的韧性损失。命中结算扣至零时由进攻方进入破韧。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense", meta = (ClampMin = "0"))
+	float ParryAttackerStaminaDamage = 8.0f;
 
 	// 进攻方被成功弹反但尚未破韧时，进入受控硬直状态的时长。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Defense")
@@ -117,42 +123,59 @@ public:
 	UAOCharacterCombatManagerComponent(const FObjectInitializer& OI = FObjectInitializer::Get());
 
 public:
-	// 统一战斗结算主入口。
+	// 统一战斗结算主入口。对有效接触另行发布一次直接受击反馈，周期跳伤不重复发布。
 	// 命中采集层只负责把“谁打到了谁”送进来；真正的敌我过滤、防御解释、资源扣除、结果广播都在这里完成。
 	void ApplyDamageToTarget(const FAttackedInfo& AttackedInfo);
 
-	// 让拥有者进入“被弹反后的硬直反应”。
+	// 让拥有者进入被弹反硬直，并把本击实际扣除的韧性告知反应能力。
 	// 这只在尚未被直接打空韧性时使用；如果韧性已经被弹反打空，就会直接转进破韧状态。
-	void HandleParriedReaction();
+	void HandleParriedReaction(float StaminaSpent = 0.0f);
 
 	// 让拥有者进入破韧状态。
 	// 这里会统一负责：广播破韧结果、上控制锁、打断能力、开启恢复定时器。
 	void HandleBrokenState(AActor* InstigatorActor = nullptr, AActor* EffectCauserActor = nullptr, const UObject* SourceObject = nullptr);
 
-	// 正式生命伤害成立后，从这里统一续接普通受击反应。
-	// CombatManager 只在这一层解释“这次要不要进 Light / Heavy”，不直接参与播放动画。
+	// 生命伤害成立后判定等级并启动共享受击能力；失败时释放受击来源，其他来源仍可限制移动。
 	void HandleConfirmedHitReact(const FAOGameplayEffectContext& EffectContext, float FinalDamage);
 
-	// 受击 GA 在允许移动窗口、结束窗口或被取消时，都会从这里统一清理受击状态。
+	// 受击 GA 结束或被取消时清理自己的标签及移动锁，不释放其他控制来源。
 	void EndHitReactState();
 
-	// 被弹反反应 GA 在允许恢复或结束时，都会从这里统一清理被弹反状态。
+	// 受击动画进入允许移动窗口时只释放受击持有的移动锁，保留受击状态直到能力结束。
+	void ReleaseHitReactMoveLock();
+
+	// 被弹反动画进入允许移动窗口时只释放自己的移动锁，破韧仍可继续限制移动。
+	void ReleaseParriedMoveLock();
+
+	// 被弹反 GA 结束或取消时清理自己的反应状态及移动锁；允许移动事件只释放移动锁。
 	void EndParriedReaction();
 
 	// 蒙太奇吸附窗口入口。
 	// NotifyState 只负责转发窗口事件，真正的目标搜索和 MotionWarping 目标写入都收口到 CombatManager。
 	bool BeginCombatMagnetWindow(const FAOCombatMagnetWindowConfig& WindowConfig);
 
+	// 地面普攻起手选择面前的有效目标，返回本次蒙太奇允许的根运动位移比例及调整后的瞄准朝向。
+	float ResolveLightAttackApproach(const UAnimMontage& Montage, float StartTime, FName StartSection, FRotator& InOutFacing) const;
+
 	// 蒙太奇吸附窗口结束时移除本次写入的 WarpTarget。
 	void EndCombatMagnetWindow(FName WarpTargetName);
 
-	float GetPartialBlockDamageMultiplier() const { return DefenseConfig.PartialBlockDamageMultiplier; }
-	float GetHitStaminaDamage() const { return DefenseConfig.HitStaminaDamage; }
-	float GetBlockStaminaDamage() const { return DefenseConfig.BlockStaminaDamage; }
+	static bool IsCombatMagnetOpponent(const AActor* SourceActor, const AActor* TargetActor);
+	static constexpr ECollisionChannel PerfectDodgeOriginChannel = ECC_GameTraceChannel3;
+	void SetPerfectDodgeWindow(bool bOpen);
+
+	// 本角色结算防御所用的角度和消耗。AI 只读同一配置来估算自己能否承受下一击。
+	const FAOCombatDefenseConfig& GetDefenseConfig() const { return DefenseConfig; }
+
+	// 受击和 AI 行为切换共用。取消允许打断的角色动作，丢弃尚未消费的输入。
+	static void InterruptCombatActions(UAbilitySystemComponent* AbilitySystemComponent);
 
 protected:
 	// 生命周期入口，目前主要保留给后续初始化扩展。
 	virtual void BeginPlay() override;
+
+	// 角色离开世界时清掉反应定时器，并归还本组件仍持有的控制器输入锁。
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 public:
 	// 组件 Tick 当前没有主逻辑，保留是为了兼容后续战斗状态扩展。
@@ -163,25 +186,12 @@ private:
 	// 结束破韧状态，恢复控制并把韧性条按当前方案直接补满。
 	void EndBrokenState();
 
-	// 对指定属性施加增量修改，并返回修改后的最新数值。
-	// 统一走这个 helper，避免韧性 / 体力这类即时扣减逻辑散写在各处分支里。
-	float ApplyAttributeDelta(UAbilitySystemComponent* AbilitySystemComponent, const FGameplayAttribute& Attribute, float DeltaValue) const;
-
-	// 判断来袭方向是否位于防御扇区内。
+	// 正面来袭才有机会被防住，侧面攻击按各自的防御角度处理。
 	// 格挡和弹反都会复用这个角度判定，只是各自使用不同的半角配置。
 	bool IsWithinDefenseAngle(const FVector& DefenderForward, const FVector& IncomingDirection, float HalfAngleDegrees) const;
 
-	// 当前版本的统一敌我收口点。
-	// 单人 PVE 下默认只允许“玩家 <-> 敌人”；未来改友伤、阵营、PVP 时，也应继续从这里扩展。
-	bool CanResolveCombatBetweenActors(const AActor* SourceActor, const AActor* TargetActor) const;
-
-	// 打断拥有者当前所有能力，并清掉输入缓存。
-	// 破韧和被弹反都需要调用它，保证角色不能继续把旧动作硬播完。
-	void InterruptAllAbilities(UAbilitySystemComponent* AbilitySystemComponent) const;
-
-	// 直接锁定或恢复角色控制。
-	// 这是破韧 / 被弹反这种“角色暂时不能移动和操作”的底层控制入口。
-	void SetOwnerControlLocked(bool bLocked) const;
+	// 按来源持有或释放移动锁；首个来源暂停移动，最后一个来源离开才恢复本组件取得的控制权。
+	void SetOwnerControlLocked(FName SourceId, bool bLocked);
 
 	// 给拥有者增删一组持久状态标签。
 	// 通过 SourceId 做来源隔离，避免破韧和被弹反互相覆盖或清错标签。
@@ -198,17 +208,17 @@ private:
 	// 根据受击级别解析正式受击状态标签。
 	FGameplayTag ResolveHitReactStateTag(EAOHitReactLevel HitReactLevel) const;
 
-	// 判断当前受击级别是否应该被现有受击状态覆盖。
+	// 已有更强受击时拒绝较弱的结果，避免短动作覆盖仍有效的控制状态。
 	bool ShouldRejectHitReactLevel(UAbilitySystemComponent* TargetASC, EAOHitReactLevel NewLevel) const;
 
 	// 把正式伤害执行层已经算好的受击强度解释成 Ignore / Light / Heavy。
 	EAOHitReactLevel ResolveHitReactLevel(UAbilitySystemComponent* TargetASC, float ResolvedHitReactStrength) const;
 
 	// 解析吸附搜索朝向。
-	// 玩家使用控制器朝向，AI 和兜底路径使用角色面朝方向。
+	// 从玩家或 AI 控制器获取水平瞄准方向，无法取得时沿角色当前朝向查找。
 	FVector ResolveCombatMagnetSearchForward(const AAOCharacter& OwnerCharacter) const;
 
-	// 在扇形范围内选择最近可吸附目标。
+	// 为近战辅助挑选无遮挡的扇形内目标，根据距离和瞄准偏差排序。
 	AActor* FindBestCombatMagnetTarget(const AAOCharacter& OwnerCharacter, const FAOCombatMagnetWindowConfig& WindowConfig, const FVector& SearchForward) const;
 
 	// 统一复用战斗系统里的“存活”过滤。
@@ -250,9 +260,25 @@ private:
 		bool bTargetBroken) const;
 
 private:
+	// 当前仍要求禁用移动的战斗来源。反应入口加入、允许移动或结束时移除，同一来源重入不累加。
+	TSet<FName> ControlLockSources;
+
+	// 本组件实际加过一次输入锁的控制器。最后一个来源离开时只向它归还一次，保留其他系统的计数。
+	TWeakObjectPtr<AController> ControlLockedController;
+
+	// 首次战斗锁介入前的移动模式；解锁仅在仍为 MOVE_None 且存活时恢复，避免把空中受击改成行走。
+	EMovementMode MovementModeBeforeControlLock = MOVE_None;
+
+	// 首次锁定前自定义移动模式的子类型，与原移动模式一起保存和恢复。
+	uint8 CustomMovementModeBeforeControlLock = 0;
+
 	// 当前战斗系统默认使用的防御语义与数值配置。
 	UPROPERTY(EditDefaultsOnly, Category = "AO|Combat Defense")
 	FAOCombatDefenseConfig DefenseConfig;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UCapsuleComponent> PerfectDodgeOrigin;
+	bool bReportedPerfectDodge = false;
 
 	// 拥有者当前是否正处于“被弹反后的短暂硬直”状态。
 	// 这是一个控制态，不等于破韧。
@@ -263,9 +289,6 @@ private:
 	// 破韧当前只承担“失衡 / 受控”语义，不应阻止后续命中继续进入正式战斗结算。
 	UPROPERTY()
 	bool bIsBroken = false;
-
-	// 结束被弹反硬直的定时器。
-	FTimerHandle ParriedReactionTimerHandle;
 
 	// 结束破韧并回满韧性的定时器。
 	FTimerHandle BrokenStateTimerHandle;

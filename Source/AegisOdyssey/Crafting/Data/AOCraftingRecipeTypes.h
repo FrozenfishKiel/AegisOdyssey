@@ -29,7 +29,11 @@ struct FAOCraftingRecipeRow : public FTableRowBase
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crafting")
 	int32 UnlockLevel = 1;
 
-	// 未达到解锁等级时，这条配方是否仍然显示在制造列表里。
+	// 需要单独学习的工艺。未指定时仅要求等级，多个设施可引用同一知识，但仍各自限定配方。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crafting")
+	FName RequiredKnowledge;
+
+	// 等级不足或未学会工艺时，决定制造列表是否仍显示这条配方。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crafting")
 	bool bVisibleBeforeUnlock = true;
 
@@ -52,6 +56,7 @@ struct FAOCraftingRecipeRow : public FTableRowBase
 	// 制造完成后统一发放的产物列表。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crafting")
 	TArray<FAOCraftingItemCount> OutputEntries;
+
 };
 
 USTRUCT(BlueprintType)

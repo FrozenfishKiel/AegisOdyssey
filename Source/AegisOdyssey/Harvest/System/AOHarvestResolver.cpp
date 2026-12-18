@@ -229,7 +229,27 @@ bool UAOHarvestResolver::FinalizeHarvestRewards(const FAOHarvestHitContext& HitC
 	}
 
 	InOutResult.RewardEntries.Reset();
-	BuildRewardEntries(*HarvestableDefinition, ToolTuning, InOutResult.bDepletedAfterHit, InOutResult);
+	const int32 Count = HarvestableDefinition->ProgressRewardCount;
+	const float Total = HarvestableDefinition->TotalHarvestProgress;
+	if (Count <= 0 || Total <= 0.f)
+	{
+		BuildRewardEntries(*HarvestableDefinition, ToolTuning, InOutResult.bDepletedAfterHit, InOutResult);
+		return true;
+	}
+
+	const auto CompletedMilestones = [Count, Total](float Remaining)
+	{
+		const float Fraction = FMath::Clamp(1.f - Remaining / Total, 0.f, 1.f);
+		return FMath::Min(Count, FMath::FloorToInt(Fraction * (Count + 1)));
+	};
+	for (int32 Roll = CompletedMilestones(InOutResult.PreviousProgress); Roll < CompletedMilestones(InOutResult.RemainingProgress); ++Roll)
+	{
+		BuildRewardEntries(*HarvestableDefinition, ToolTuning, false, InOutResult);
+	}
+	if (InOutResult.bDepletedAfterHit)
+	{
+		BuildRewardEntries(*HarvestableDefinition, ToolTuning, true, InOutResult);
+	}
 	return true;
 }
 

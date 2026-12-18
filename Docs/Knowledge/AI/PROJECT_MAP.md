@@ -28,6 +28,8 @@ aliases:
 
 ## 1.1 当前文档入口怎么读
 
+设计或调整 NPC 与敌人行为时，先读 [AI 行为架构规范](BEHAVIOR_ARCHITECTURE.md)，再按下列入口核对现有实现。
+
 如果只是想按当前实现快速接手，建议优先顺序固定为：
 
 1. [[AI 项目地图]]
@@ -77,7 +79,7 @@ aliases:
 
 - `CurrentTarget` 来自 `AAOAIPlayerBotController::GetCurrentTarget()`
 - `DistanceToTarget` 是 Pawn 到目标的真实世界距离
-- `bIsInAttackRange` 是 `Distance <= 当前武器 AIAttackRange`
+- `bIsInAttackRange` 表示双方处于当前武器的普攻起手区间。距离由武器校准值或实际判定插槽，以及双方胶囊共同决定。
 
 ### 3.2 决策入口
 
@@ -247,3 +249,82 @@ aliases:
 
 1. [[AI 库存决策运行时调试与当前阻塞点 2026-06-16]]
 2. [[Item Semantic Tags Shared By AI And Player 2026-06-16]]
+
+## 11. 盟友派工阅读导航与 TestMap 手动验收
+
+以下步骤用于复测单机派工。先看关卡怎样生成队员，再沿背包提交、队列推进、标点变更查到角色动作。各组末尾列出源码依据和排查入口。
+
+### 11.1 选人和保存工作
+
+1. 打开 `/Game/Levels/TestMap`，在世界设置的 `Team → Starting Allies` 核对队员的角色类和工作树。测试用的斧和镐放在该队员的 `Items` 中，不据此推定正式开局装备。
+2. 单人运行，按 `M` 打开地图。在树木附近按中键立旗，再分别在矿脉和野生植物附近立旗。记下各旗编号，关闭地图。
+3. 按 `Tab` 打开背包。点顶部「团队管理」，再点左侧队员。首次派工前应看到空队列。
+4. 点「伐木」，选树木附近的旗。确认选点后才出现「工作半径」，调到能覆盖一棵树且排除另一棵树的距离。
+5. 点「保存工作」，核对首行的类别、旗号和米数。依次用另外两面旗保存「采矿」和「采集」。关闭再打开背包，重新选人，核对三项顺序。
+
+逐帧回看点击「团队管理」页签、队员、工种、标点和「保存工作」前后的画面，各步应直接显示对应内容，不闪空白或旧选项，单击保存只新增一行。拖动半径滑块时让服务端更新所选标点的名称，保持按住并继续拖动，米数应持续跟随指针，松手后核对新名称和最终米数，保存并关窗重开后再核对一次。
+
+队员缺失先查 [AAOWorldSettings::StartingAllies](../../../Source/AegisOdyssey/GameModes/AOWorldSettings.h) 和 [UAOTeamComponent::SpawnAllies](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp)。保存异常从 [UAOLayout_Inventory::RefreshTeam](../../../Source/AegisOdyssey/UI/Layouts/AOLayout_InventoryTeam.cpp) 跟到 [ServerAddOrder_Implementation](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp)。
+
+### 11.2 执行、受阻和下一轮
+
+**文档状态**　单机复测步骤，2026-12-18。以下为预期结果，源码依据见本节末尾。
+
+1. 将首项伐木半径调到覆盖多棵树，留一棵在圈外。关闭背包，观察队员砍倒一棵后收斧，再走向下一棵，途中不续挥。倒木挡住起步路线且侧面有安全通路时，应绕开倒木。圈外的树不扣进度。圈内清空后应依次采矿、拾取野生植物。核对各节点进度、植物消失和队员库存变化。
+2. 在独立测试局把首项标点放到无树处，第二项指向可采的矿脉，第三项指向野生植物。首项应保留，队员转去采矿。
+3. 采矿期间把首项的旗移动到有树处。当前项应继续，余项也应按顺序处理，整轮结束后才回头伐木。重开团队页核对原安排仍在。
+4. 单独测缺工具时，开局前临时从测试队员的 `Items` 中取出斧，保留镐。重跑有树、有矿的前两项。伐木应显示「缺工具」并保留，队员应转去采矿。结束后恢复原配置。
+5. 分局让队员有空位但剩余负重不足，或负重充足但没有可用空位及可合并的堆叠。产出随机，以实际装不下整批材料的那一击为准。对比命中前后，树的剩余进度和队员库存应不变。队员应停斧，保留伐木项并显示「负重不足」或「空间不足」，依次检查后项。
+6. 保持受阻一轮，确认不再空砍。在后项执行期间通过测试场景的库存接口转走材料，核实已能接收整批产物。队员应等到下一轮才重新伐木。另测受阻时撤单或按第 12.2 节恢复敌对，再腾出空间，旧动作不应重启。
+7. 玩家和队员使用相同装备、持同款斧，分别从同一起点沿平地跑向同一棵树。玩家对准路线按住 `W`，队员通过伐木派工前往。逐帧记录实际水平速度（厘米/秒）、`GetLastMovementInputVector()` 和 `GetCurrentAcceleration()`，对比起跑、稳定跑动和刹车。在相近实速下从侧面核对抬腿、步幅和落脚，检查是否碎步或滑脚。
+8. 改走有转弯的路线，观察队员转向后能否在树前刹住、对准再挥斧。按第 12 节让巡逻员在赶路时恢复敌对，再征召并重新派工，检查旧路线和挥斧输入未残留。移动异常时对照 [UAOHeroComponent::Input_Move](../../../Source/AegisOdyssey/Character/AOHeroComponent.cpp)、[AAOCharacter 构造时的 bUseAccelerationForPaths](../../../Source/AegisOdyssey/Character/AOCharacter.cpp) 和 [AAOAIPlayerBotController::OnPossess](../../../Source/AegisOdyssey/Player/AAOAIPlayerBotController.cpp)。
+
+收斧、换项和容量复查先看 [AOAllyWork.cpp](../../../Source/AegisOdyssey/Character/AOAllyWork.cpp) 的 `FSTT_ApproachWork::Tick`、`FSTT_PerformWork::Tick` 和 `UAOAllyWork::Advance`，再对照 [UAOTeamComponent::Report](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp) 的工作编号与状态。起步卡住查 [AAOAIPlayerBotController::FindPathForMoveRequest](../../../Source/AegisOdyssey/Player/AAOAIPlayerBotController.cpp)，拒收后仍扣进度或发物品查 [UGA_Harvest::ExecuteHarvestHit 和 TryCommitHarvestRewards](../../../Source/AegisOdyssey/Harvest/Abilities/GA_Harvest.cpp)。
+
+### 11.3 同一标点和队列上限
+
+1. 另开一局，给同一队员保存两项引用同一面旗、半径不同的工作，再加一项引用另一面旗的工作。
+2. 按 `M`，点共用的旗，选「移动标点」，中键选新位置，点「保存」。复查两项应跟随新位置并各自保留原半径，旧位置不再结算。
+3. 点同一面旗，选「删除标点」。共用该旗的两项都应移除，另一面旗的工作应保留。
+4. 连续追加到第 10 项。确认队列已满，无法再加第 11 项。删除中间一行后应能补入一项，其余行保持相对顺序。
+
+标点变更先查 [UAOTeamComponent::MarkerChanged](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp) 和 [UAOAllyWork::Refresh](../../../Source/AegisOdyssey/Character/AOAllyWork.cpp)。数量或删除异常核对 [FAOTeamMember::Capacity](../../../Source/AegisOdyssey/Player/AOTeamComponent.h) 和 [ServerRemoveOrder_Implementation](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp)。
+
+## 12. TestMap 征召、派工和恢复敌对复测
+
+**文档状态**　单机开发版验收步骤，2026-12-17。以下为预期结果，各组末尾列出源码依据和排查入口。
+
+### 12.1 从巡逻和出招中征召
+
+1. 用 Development Editor 在 `/Game/Levels/TestMap` 开单机局。核对 `BP_Character_test`、`BP_CharacterTestPC`、`ST_CharacterTestAIStateTree`，以及世界设置 `Team → Starting Allies[0] → Work Tree` 的 `ST_AllyWork`。控制台命令每次选离玩家最近且带敌人树的角色，用日志中的角色名确认前后是同一人。
+2. 保持默认库存，让敌人先巡逻。玩家走到其正面接近、轻击，检查它自行选敌和应对。另开一局将铁剑放进敌人未选中的快捷栏槽，确认手上无剑，再用相同输入观察它自行装备并出招。
+3. 分别在巡逻途中和敌人起手后执行 `AO.AI.Recruit 1`。等日志出现 `[AIChange]` 和 `recruited; enemy=0`。旧移动或攻击应结束，目标和焦点清空，后续挥击不再伤到队友。按 `Tab → 团队管理`，应新增一名待命的「巡逻员」，原库存和装备仍在，队列为空。
+
+无切换日志先查 [TestRecruitment](../../../Source/AegisOdyssey/System/AOGlobalConsoleCommands.cpp) 和服务器蓝图入口 [RequestTeamChange](../../../Source/AegisOdyssey/Player/AAOAIPlayerBotController.cpp)。仍在追击或命中时查同文件的 `ClearBehaviorActions` 和 [ApplyDamageToTarget](../../../Source/AegisOdyssey/Character/AOCharacterCombatManagerComponent.cpp)。
+
+### 12.2 工作中断和完成后恢复敌对
+
+1. 按第 11.1 节给巡逻员派工。空手局检查缺工具时能转到采集。工具局在派工前用测试库存的 [WhenItemExchange](../../../Source/AegisOdyssey/Inventory/AOInventoryComponent.cpp) 将斧、镐移入巡逻员空槽，核对来源和接收方的物品。
+2. 分局在赶路时、挥斧命中前、三项工作完成后执行 `AO.AI.Recruit 0`。看到 `hostile; enemy=1` 后，队员行应消失，原工作停止，旧目标不能再扣进度或发奖励，已入包的产物应保留。再次靠近并轻击，确认它能重新接战。
+3. 移动旧旗，确认不会唤醒工作。重新征召后核对新入队编号和空队列，用旧编号调用 `ServerAddOrder` 不应写入。用新编号正常派工，确认仍可执行。
+4. 复测树根附近的站位时，从 TestMap 的平面坐标（-1568，50）向（-780，-900）的树派工，单位为厘米。检查导航按投影到可走地面的实际目标验收到点，随后开始挥斧。到点本身不产生材料。若角色已经停在树旁却反复报受阻，查 [UGA_NavigationMove::OnPathFinished](../../../Source/AegisOdyssey/AbilitySystem/Abilities/Attack/Locomotion/GA_NavigationMove.cpp)。
+
+若旧工作继续，沿 [ReturnToHostileBehavior](../../../Source/AegisOdyssey/Player/AAOAIPlayerBotController.cpp)、[UAOAllyWork::StopLogic 和 EndPlay](../../../Source/AegisOdyssey/Character/AOAllyWork.cpp)、[RemoveMember 和 ServerAddOrder_Implementation](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp) 检查退出和入队编号。
+
+### 12.3 重复切换和卸载
+
+1. 重复征召、派工、恢复敌对。每次检查敌人树与工作树未同时运行，入队时只有一个工作组件，离队后为零。空闲后执行 `obj gc`，复核旧组件、导航回调和库存决策订阅没有逐轮累积。
+2. 在测试蓝图同帧连续提交相反的 `RequestTeamChange`，交换顺序重测，应以最后一次有效请求为准。另测提交后立即 `UnPossess`，下一帧不得执行旧请求。工作中退出并重开关卡，检查无旧队员、重复回调、断言或崩溃。
+3. 对仍在场的角色主动解除控制，再由原控制器接管。检查角色的 `OnDestroyed` 在交还后不含旧控制器的 `OnPawnDeath`，重新接管后只有一份。再次征召后销毁角色，团队行应消失，临时控制器按原配置延时销毁。日志中不应再有 `InvocationList[ CurFunctionIndex ] != InDelegate` 断言。
+
+残留先查 [敌人树 StopLogic 和 TickComponent](../../../Source/AegisOdyssey/StateTree/AI/Enemies/AOAILogicStateTreeComponentBase.cpp)、[OnUnPossess](../../../Source/AegisOdyssey/Player/AAOAIPlayerBotController.cpp) 和 [团队 EndPlay](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp)。
+
+### 12.4 监听服与两个远端客户端回归
+
+1. 用 Development Editor 独立进程启动 `/Game/Levels/TestMap?listen -game -port=7777`。再分别用 `127.0.0.1:7777 -game` 启动两个客户端 A、B。确认三名玩家均已进入，A 负责指挥，B 在现场观察。
+2. 在监听服测试蓝图对巡逻员的 AI 控制器调用 `RequestTeamChange`，传入远端 A 的 `UAOTeamComponent`、`ST_AllyWork` 和「巡逻员」。`AO.AI.Recruit` 仅供单机使用。只有 A 的团队页应新增该角色。
+3. 服务端按第 12.2 节备好斧和镐。A 给巡逻员依次派伐木和采矿，等树耗尽。A、B 都应看到同一角色从挥斧切到挥镐，资源进度和奖励只在服务器结算一次。
+4. 对照三端同一角色的组件和运行状态。服务端巡逻时只运行敌人树，征召待命时两树均停，派工时只运行工作树。两个客户端均不运行这两棵上层树。换装同步完成后，各端同一装备动作树至多一份，旧工具的动作树应退出。
+5. 采矿时断开 A，保留 B。核对服务器收回 A 的初始队员、撤销工作和旧订阅，原关卡巡逻员仍在且恢复敌对，B 能看到变化。执行 `obj gc` 后复查旧工作组件，A 重连后应无旧派工。
+
+名单或断线异常查 [UAOTeamComponent 的复制与 EndPlay](../../../Source/AegisOdyssey/Player/AOTeamComponent.cpp)，重复动作树查 [装备组件的创建和移除](../../../Source/AegisOdyssey/Equipment/Features/AOEquipmentFeatureAction_AddComponents.cpp)。

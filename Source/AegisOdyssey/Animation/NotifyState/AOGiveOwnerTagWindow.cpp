@@ -3,6 +3,8 @@
 
 #include "AOGiveOwnerTagWindow.h"
 #include "AbilitySystemBlueprintLibrary.h"
+#include "AegisOdyssey/AOStateTags.h"
+#include "AegisOdyssey/Character/AOCharacterCombatManagerComponent.h"
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOGiveOwnerTagWindow)
 
@@ -33,6 +35,13 @@ void UAOGiveOwnerTagWindow::NotifyBegin(USkeletalMeshComponent* MeshComp, UAnimS
 	if (GiveTag.IsValid())
 	{
 		ASC->AddLooseGameplayTag(GiveTag);
+		if (GiveTag == AOStateTags::Ability_Roll_PerfectDodge && ASC->GetTagCount(GiveTag) == 1)
+		{
+			if (auto* Combat = OwnerActor->FindComponentByClass<UAOCharacterCombatManagerComponent>())
+			{
+				Combat->SetPerfectDodgeWindow(true);
+			}
+		}
 		//UE_LOG(LogTemp, Log, TEXT("AOCombatWindow: Added CombatWindowTag to %s"), *AOCharacter->GetName());
 	}}
 
@@ -69,5 +78,12 @@ void UAOGiveOwnerTagWindow::NotifyEnd(USkeletalMeshComponent* MeshComp, UAnimSeq
 	if (GiveTag.IsValid())
 	{
 		ASC->RemoveLooseGameplayTag(GiveTag);
+		if (GiveTag == AOStateTags::Ability_Roll_PerfectDodge && !ASC->HasMatchingGameplayTag(GiveTag))
+		{
+			if (auto* Combat = OwnerActor->FindComponentByClass<UAOCharacterCombatManagerComponent>())
+			{
+				Combat->SetPerfectDodgeWindow(false);
+			}
+		}
 		UE_LOG(LogTemp, Log, TEXT("AOCombatWindow: Removed CombatWindowTag from %s"), *AOCharacter->GetName());
 	}}

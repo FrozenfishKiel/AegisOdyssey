@@ -26,6 +26,11 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Projectile")
 	bool bUseAvatarFacing = true;
 
+	// 玩家是否从准心射线上发射投射体。与跟随施法者朝向同时启用时，在射线上取施法者深度，
+	// 遇到遮挡就向镜头收近。其余情况下从配置的 Socket 或角色位置出发，再应用生成偏移。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Projectile", meta = (EditCondition = "bUseAvatarFacing"))
+	bool bSpawnOnPlayerAimRay = false;
+
 	// 投射体飞行速度。
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Projectile")
 	FScalableFloat ProjectileSpeed = FScalableFloat(1600.0f);

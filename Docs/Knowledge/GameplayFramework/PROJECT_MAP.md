@@ -12,7 +12,7 @@ aliases:
 
 # GameplayFramework 项目地图
 
-更新时间：2026-05-19  
+更新时间：2026-12-17 复核工作台操作位，其余章节沿用 2026-05-19 记录。
 适用范围：当前项目里 GAS 运行时上下文、Ability 实例复制边界、属性复制回调边界、`StateTree` 事件注入边界、`SmartObject` 接线边界这几块已经核实的事实。  
 不适用范围：敌人 AI 决策值与巡逻/目标状态真相、具体 StateTree 资产排布、所有还未进入首轮深提炼的别的 GameplayFramework 主题。
 
@@ -140,14 +140,7 @@ aliases:
 1. 工程已经启用 `GameplayStateTreeModule / StateTreeModule / AIModule / NavigationSystem`
 2. 工程已经有 `DefaultStateTree` 自动挂载和动态添加组件后的 `RestartLogic()` 补偿链
 3. 工程已经有通用 `FSTT_MoveToLocation`
-4. 但工程还没有启用 `SmartObjects` / `GameplayBehaviorSmartObjects` 插件
-5. `Build.cs` 没有 `SmartObjectsModule`
-6. 源码、配置和内容资产里都没有当前项目对 `SmartObject` 的正式接线
-
-因此当前正确理解是：
-
-- `SmartObject` 的项目前置条件已经具备一部分
-- 但它本身还没有进入当前运行时主链
+4. 工程启用了 `SmartObjects` 与 `SmartObjectsModule`。[普通工作台](../../../Source/AegisOdyssey/Crafting/AOWorkbench.cpp)注册 [SO_ProductionStation](../../../Content/Games/Items/Buildings/SO_ProductionStation.uasset) 的操作位，供玩家与 AI 互斥使用。范围见[操作位与设施队列](../BuildingSystem/SMART_OBJECTS_AND_WORKSTATIONS.md)。
 
 ## 8. 当前真相层和消费层
 

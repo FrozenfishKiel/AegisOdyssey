@@ -1,6 +1,7 @@
 ﻿// Fill out your copyright notice in the Description page of Project Settings.
 
 #include "AOSkillAbility_Fireball.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
@@ -16,6 +17,7 @@
 UAOSkillAbility_Fireball::UAOSkillAbility_Fireball(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	SpawnProjectileEventTag = AOSkillEventTags::GameplayEvent_Skill_Fireball_SpawnProjectile;
 	RuntimeProjectileClass = AAOSkillProjectile_Fireball::StaticClass();
 }

@@ -28,6 +28,10 @@ struct FSTT_SendCombatCommandInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "要通过 Hero 指令入口发送出去的输入标签。"))
 	FGameplayTag InputTag;
 
+	// 该输入最后启动的共享能力类型。等待模式可用它观察由其他状态树转发、未直接绑定输入的动作。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	TSubclassOf<UGameplayAbility> AbilityClassToObserve;
+
 	// 这次要模拟哪一种输入事件。
 	// 不同技能可能依赖 Press / Release / Trigger 等不同输入语义。
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "本次要注入的输入事件类型。"))
@@ -73,6 +77,10 @@ struct FSTT_SendCombatCommandInstanceData
 	UPROPERTY(EditAnywhere, Category = "Output", meta = (ToolTip = "仅用于 WaitForCompletionIfActivated。true 表示任务在没有观察到激活的情况下按设计成功结束。"))
 	bool bFinishedWithoutActivation = false;
 
+	// 按住类输入随行为状态退出而释放，避免打断或脱战后角色还保持格挡。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	bool bReleaseInputOnExit = false;
+
 	// 自从 EnterState 以来，这个 Task 已经累计等待了多久。
 	UPROPERTY(EditAnywhere, Category = "Output", meta = (ToolTip = "任务当前已经等待的时长。"))
 	float ElapsedWaitTime = 0.0f;
@@ -91,6 +99,17 @@ struct FSTT_SendCombatCommandInstanceData
 
 	UPROPERTY(Transient)
 	float EnterWorldTimeSeconds = -1.0f;
+
+	// 受压时最多再补几次按键。实际开始翻滚或意图改变就提前收手。
+	UPROPERTY(EditAnywhere, Category="Config|Escape", meta=(ClampMin="0", ClampMax="8"))
+	int32 RollRetryCount = 4;
+	// 两次闪避输入之间的游戏秒数，避免同帧重复递交。
+	UPROPERTY(EditAnywhere, Category="Config|Escape", meta=(ClampMin="0.05", Units="s"))
+	float RollRetryInterval = 0.13f;
+	// 当前脱身请求还可补发几次。每次进入行为都按当时压力初始化，其他输入为零。
+	int32 RemainingRollPresses = 0;
+	// 下一次补按的最早世界时刻，按键后推进，避免低帧时一帧补完。
+	float NextRollPress = 0.0f;
 };
 
 USTRUCT(DisplayName = "Send Combat Command", Category = "AegisOdyssey|AI")
@@ -107,8 +126,11 @@ struct AEGISODYSSEY_API FSTT_SendCombatCommand : public FStateTreeTaskCommonBase
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 在共享入口提交输入；武器已逼近时放弃滞留的普攻请求。等待模式决定后续是否观察动作。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	// 配置释放且已发出按键请求时，退出状态会向共享入口尝试发送 Release。
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 
 private:
 	// 解析这次命令真正应该发给谁。
@@ -124,13 +146,12 @@ private:
 	// 这里负责解析应该观察哪一个 ASC。
 	UAbilitySystemComponent* ResolveAbilitySystemComponent(AActor* CommandTarget) const;
 
-	// 收集所有命中这个 InputTag 的 AbilitySpec，
+	// 按显式能力类型或输入标签收集本次需要观察的 AbilitySpec，
 	// 同时记录在发送命令之前就已经处于激活态的那些 Spec，
 	// 这样后面才能判断“这次是不是新激活出来的能力”。
-	void GatherMatchingAbilitySpecHandles(const UAbilitySystemComponent& AbilitySystemComponent, const FGameplayTag& InputTag, TArray<FGameplayAbilitySpecHandle>& OutMatchingHandles, TArray<FGameplayAbilitySpecHandle>& OutActiveHandles) const;
+	void GatherMatchingAbilitySpecHandles(const UAbilitySystemComponent& AbilitySystemComponent, FInstanceDataType& Data) const;
 
-	// 返回第一个“现在是 Active，但发送命令之前并不在激活快照里”的能力。
-	// 也就是这次输入之后新进入激活态的候选能力。
+	// 用发送前的快照排除之前的动作，给等待逻辑提供本次输入可能启动的能力。
 	FGameplayAbilitySpec* FindNewlyActivatedAbility(const UAbilitySystemComponent& AbilitySystemComponent, const TArray<FGameplayAbilitySpecHandle>& MatchingHandles, const TArray<FGameplayAbilitySpecHandle>& PreviouslyActiveHandles) const;
 
 	// 优先使用世界时间来计算等待时长。

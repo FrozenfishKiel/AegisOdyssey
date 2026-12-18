@@ -4,11 +4,10 @@
 #include "AIController.h"
 #include "NavFilters/NavigationQueryFilter.h"
 #include "StateTreeTaskBase.h"
+#include "STT_MoveToLocation.h"
 #include "STT_MoveToTarget.generated.h"
 
 class AActor;
-class UAITask_MoveTo;
-class IGameplayTaskOwnerInterface;
 
 USTRUCT()
 struct FSTT_MoveToTargetInstanceData
@@ -20,9 +19,7 @@ struct FSTT_MoveToTargetInstanceData
 	UPROPERTY(EditAnywhere, Category = "Input")
 	TObjectPtr<AActor> TargetActor = nullptr;
 
-	// 到达判定半径。
-	// AI 只要进入这个半径范围内，就算这次移动成功，
-	// 并不是必须精确站到目标原点上。
+	// 到点容差，单位厘米。节点配置传给寻路系统，决定离目标多远时算到达。
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", UIMin = "0.0"))
 	float AcceptableRadius = 100.0f;
 
@@ -41,13 +38,11 @@ struct FSTT_MoveToTargetInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bAllowPartialPath = true;
 
-	// 是否持续追踪移动中的目标。
-	// 适用于追逐正在移动的 Actor。
+	// 持续跟随开关。启用后，即使到过目标附近，也可随同一个目标继续移动。
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bTrackMovingGoal = true;
 
-	// 是否在“目标 Actor 本身发生切换”时，重建一次 Move 请求。
-	// 这和持续追踪目标位置不是一回事：前者处理“换目标”，后者处理“同一目标在移动”。
+	// 目标换人时允许本次追击结束，由行为对新目标重新发出请求。
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bTrackTargetActorChanges = true;
 
@@ -59,28 +54,23 @@ struct FSTT_MoveToTargetInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bProjectGoalLocation = true;
 
-	// 到达判定时，是否把 AI 自己的胶囊体半径也算进去。
+	// 自身胶囊是否计入到点距离。由节点配置决定引擎何时报告到达。
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bReachTestIncludesAgentRadius = true;
 
-	// 到达判定时，是否把目标自身的包围体半径也算进去。
+	// 目标胶囊是否计入到点距离。开启时，不同体型可采用相同的表面容差。
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bReachTestIncludesGoalRadius = true;
 
-	UPROPERTY(Transient)
-	TObjectPtr<AAIController> AIController = nullptr;
+	// 请求是否随主动离开状态而停止。导航失败、强制状态与对象消失仍能结束移动。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	bool bAllowBehaviorCancel = true;
 
-	UPROPERTY(Transient)
-	TScriptInterface<IGameplayTaskOwnerInterface> TaskOwner = nullptr;
+	// 当前行为拥有的导航能力标识。只有这一段移动的回调能完成本节点。
+	FAOStateTreeNavigationMove Move;
 
-	// 记录这次 Move 请求实际追的是谁。
-	// Tick 时靠它判断“目标是不是已经从 A 换成了 B”。
-	UPROPERTY(Transient)
-	TObjectPtr<AActor> CachedTargetActor = nullptr;
-
-	// 真正和寻路 / 路径跟随系统打交道的底层 AI Task。
-	UPROPERTY(Transient)
-	TObjectPtr<UAITask_MoveTo> MoveToTask = nullptr;
+	// 激活时解析出的追击目标，用弱引用识别后续换人或丢失。
+	TWeakObjectPtr<AActor> StartedTarget;
 };
 
 USTRUCT(DisplayName="Move To Target", Category="AegisOdyssey|AI")
@@ -90,19 +80,23 @@ struct AEGISODYSSEY_API FSTT_MoveToTarget : public FStateTreeTaskCommonBase
 
 	using FInstanceDataType = FSTT_MoveToTargetInstanceData;
 
+	// 目标可能由绑定更新，节点会观察换人。路径进展仍由 GT 回调。
 	FSTT_MoveToTarget();
 
+	// 为当前角色的追击节点分配独立的目标绑定和移动标识。
 	virtual const UStruct* GetInstanceDataType() const override
 	{
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 根据目标和配置建立追击，交给角色导航能力执行。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	// 发现换目标时按当前取消规则释放旧追击，完成后由状态树重选。
 	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	// 退出时放弃本节点对当前导航的控制。
 	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 
 private:
-	AActor* ResolveTargetActor(FStateTreeExecutionContext& Context) const;
-	AAIController* ResolveAIController(const FStateTreeExecutionContext& Context) const;
-	EStateTreeRunStatus PerformMoveTask(FStateTreeExecutionContext& Context, AAIController& AIController) const;
+	// 优先读取状态树的显式目标，缺少绑定时使用原有控制器的当前目标。
+	static AActor* ResolveTargetActor(const FInstanceDataType& Data, AAIController& Controller);
 };

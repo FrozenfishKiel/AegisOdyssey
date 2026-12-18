@@ -22,36 +22,18 @@ UAOFormalEquipmentManagerComponent::UAOFormalEquipmentManagerComponent(const FOb
 	SetIsReplicatedByDefault(true);
 }
 
-void UAOFormalEquipmentManagerComponent::OnItemUse(FAOInventoryEntry& TargetItem)
+bool UAOFormalEquipmentManagerComponent::EquipInMatchingSlot(UAOFormalEquipmentInstance& Item)
 {
-	// 正式装备仍然复用“从库存里使用物品”的入口。
-	// 这里不直接写死头盔槽 / 鞋子槽，而是先从定义里解析正式槽类型，
-	// 再把这件来源实例路由到它对应的唯一正式槽。
-	if (TargetItem.Instance == nullptr)
+	const UAOFormalEquipmentDefinition* Definition = Item.GetFormalEquipmentDefinition();
+	if (Definition)
 	{
-		return;
-	}
-	UAOFormalEquipmentInstance* FormalEquipmentInstance = Cast<UAOFormalEquipmentInstance>(TargetItem.Instance);
-	if (FormalEquipmentInstance == nullptr)
-	{
-		return;
-	}
-
-	const UAOFormalEquipmentDefinition* FormalEquipmentDefinition = FormalEquipmentInstance->GetFormalEquipmentDefinition();
-	if (FormalEquipmentDefinition == nullptr)
-	{
-		return;
-	}
-
-	const EAOFormalEquipmentSlotType SlotType = FormalEquipmentDefinition->GetFormalSlotType();
-	for (int32 SlotIndex = 0; SlotIndex < FormalEquipmentSlots.Num(); ++SlotIndex)
-	{
-		if (FormalEquipmentSlots[SlotIndex].SlotType == SlotType)
+		const int32 Index = FormalEquipmentSlots.IndexOfByPredicate([Definition](const FAOFormalEquipmentSlotEntry& Slot)
 		{
-			RequestEquipInventoryItemToSlot(TargetItem.Instance, SlotIndex);
-			return;
-		}
+			return Slot.SlotType == Definition->GetFormalSlotType();
+		});
+		return RequestEquipInventoryItemToSlot(&Item, Index);
 	}
+	return false;
 }
 
 bool UAOFormalEquipmentManagerComponent::IsValidFormalSlotIndex(int32 SlotIndex) const
@@ -185,38 +167,57 @@ bool UAOFormalEquipmentManagerComponent::UnequipFormalSlot(int32 SlotIndex)
 
 void UAOFormalEquipmentManagerComponent::SyncFormalEquipmentFromInventoryProjection(const TArray<FAOInventoryEntry>& Slots)
 {
+	// 只处理服务端已提交的完整快照。客户端直接接收复制的槽位和装备实体。
 	if (!GetOwner() || !GetOwner()->HasAuthority() || Slots.Num() < FormalEquipmentSlots.Num())
 	{
 		return;
 	}
 
-	// 正式装备栏的运行时真相不直接信任 UI，也不自己维护另一份独立容器。
-	// 它始终以 FormalEquipmentSlotInventoryComponent 当前的库存投影为输入，
-	// 再把每个槽翻译回 EquippedInstance + 已授予 AbilitySet 句柄。
 	for (int32 SlotIndex = 0; SlotIndex < FormalEquipmentSlots.Num(); ++SlotIndex)
 	{
 		FAOFormalEquipmentSlotEntry& SlotEntry = FormalEquipmentSlots[SlotIndex];
-		UAOFormalEquipmentInstance* IncomingInstance = Cast<UAOFormalEquipmentInstance>(Slots[SlotIndex].Instance);
-
-		// 这里再次做运行时限类校验，避免外部有人绕过 UI 把错误物品塞进正式槽投影。
-		if (IncomingInstance != nullptr && !CanAcceptInventoryItemForFormalSlot(IncomingInstance, SlotIndex))
+		UAOInventoryItemInstance* Item = Slots[SlotIndex].Instance;
+		// 错槽和重复通知都保留原实例，避免重新授予属性或打断正在模拟的布料。
+		if (SlotEntry.EquippedInstance == Item || (Item && !CanAcceptInventoryItemForFormalSlot(Item, SlotIndex)))
 		{
 			continue;
 		}
 
-		// 同一个槽当前装备实例没有变化时，不要重复回收 / 重授 AbilitySet，
-		// 否则后面很容易把句柄链路和叠加结果弄脏。
-		if (SlotEntry.EquippedInstance == IncomingInstance)
+		ReleaseSlot(SlotEntry);
+		if (!Item)
 		{
 			continue;
 		}
 
-		RemoveAbilitySetsForSlot(SlotEntry);
+		// 校验已确保定义与槽位匹配。先记录穿戴，再按定义生成实体，纯外观装备不依赖能力系统。
+		UAOFormalEquipmentInstance* IncomingInstance = CastChecked<UAOFormalEquipmentInstance>(Item);
 		SlotEntry.EquippedInstance = IncomingInstance;
-		ApplyAbilitySetsForSlot(SlotEntry);
+		const UAOFormalEquipmentDefinition* Definition = IncomingInstance->GetFormalEquipmentDefinition();
+		IncomingInstance->SpawnEquipmentActors(Definition->ActorToSpawn);
+		if (UAOAbilitySystem* AbilitySystem = GetAbilitySystemComponent())
+		{
+			for (const TObjectPtr<UAOAbilitySet>& AbilitySet : Definition->GetAbilitySetsToGrant())
+			{
+				if (AbilitySet)
+				{
+					AbilitySet->GiveToAbilitySystem(AbilitySystem, &SlotEntry.GrantedHandles, IncomingInstance);
+				}
+			}
+		}
 	}
+}
 
-	OnRep_FormalEquipmentSlots();
+void UAOFormalEquipmentManagerComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	// 角色退出可能没有最后一次库存通知。由生成实体的服务端逐槽释放，再交给父类拆除组件。
+	if (GetOwner() && GetOwner()->HasAuthority())
+	{
+		for (FAOFormalEquipmentSlotEntry& SlotEntry : FormalEquipmentSlots)
+		{
+			ReleaseSlot(SlotEntry);
+		}
+	}
+	Super::EndPlay(EndPlayReason);
 }
 
 void UAOFormalEquipmentManagerComponent::BeginPlay()
@@ -267,12 +268,6 @@ void UAOFormalEquipmentManagerComponent::CheckDefaultInitialization()
 	ContinueInitStateChain(StateChain);
 }
 
-void UAOFormalEquipmentManagerComponent::OnRep_FormalEquipmentSlots()
-{
-	// 当前先保留为空。
-	// 如果后续要做正式装备栏 UI 的显式客户端刷新桥接，可以从这里补发通知。
-}
-
 void UAOFormalEquipmentManagerComponent::ServerRequestEquipInventoryItemToSlot_Implementation(UAOInventoryItemInstance* InventoryItemInstance, int32 SlotIndex)
 {
 	EquipInventoryItemToSlot(InventoryItemInstance, SlotIndex);
@@ -316,50 +311,19 @@ UAOAbilitySystem* UAOFormalEquipmentManagerComponent::GetAbilitySystemComponent(
 	return nullptr;
 }
 
-bool UAOFormalEquipmentManagerComponent::ApplyAbilitySetsForSlot(FAOFormalEquipmentSlotEntry& SlotEntry)
+void UAOFormalEquipmentManagerComponent::ReleaseSlot(FAOFormalEquipmentSlotEntry& SlotEntry)
 {
-	// 先清空旧句柄，确保这一轮记录到的只会是“当前这件装备”授予出来的结果。
-	// 这样后面卸下或替换时，才能按件回收，而不是模糊地整组清理。
-	SlotEntry.GrantedHandles = FAOAbilitySet_GrantedHandles();
-
-	const UAOFormalEquipmentInstance* EquippedInstance = SlotEntry.EquippedInstance;
-	const UAOFormalEquipmentDefinition* FormalEquipmentDefinition = EquippedInstance ? EquippedInstance->GetFormalEquipmentDefinition() : nullptr;
-	UAOAbilitySystem* AbilitySystem = GetAbilitySystemComponent();
-	if (FormalEquipmentDefinition == nullptr || AbilitySystem == nullptr)
+	// 先按来源逐层回收属性。即使能力系统已解绑，也要通过原实例销毁场景实体，再清空穿戴记录。
+	// 卸下回包时，库存仍持有原物品实例。
+	if (UAOAbilitySystem* AbilitySystem = GetAbilitySystemComponent())
 	{
-		return false;
+		SlotEntry.GrantedHandles.TakeFromAbilitySystemStackAware(AbilitySystem);
 	}
-
-	bool bGrantedAnyAbilitySet = false;
-	for (const TObjectPtr<UAOAbilitySet>& AbilitySet : FormalEquipmentDefinition->GetAbilitySetsToGrant())
+	if (IsValid(SlotEntry.EquippedInstance))
 	{
-		if (AbilitySet == nullptr)
-		{
-			continue;
-		}
-
-		// 正式装备现在和武器统一走 Definition.AbilitySetsToGrant。
-		// 这样属性 GE、能力和附带 AttributeSet 都复用同一套授予 / 回收句柄机制。
-		AbilitySet->GiveToAbilitySystem(AbilitySystem, &SlotEntry.GrantedHandles, SlotEntry.EquippedInstance);
-		bGrantedAnyAbilitySet = true;
+		SlotEntry.EquippedInstance->DestoryEquipmentActors();
 	}
-
-	return bGrantedAnyAbilitySet;
-}
-
-void UAOFormalEquipmentManagerComponent::RemoveAbilitySetsForSlot(FAOFormalEquipmentSlotEntry& SlotEntry)
-{
-	UAOAbilitySystem* AbilitySystem = GetAbilitySystemComponent();
-	if (AbilitySystem == nullptr)
-	{
-		SlotEntry.GrantedHandles = FAOAbilitySet_GrantedHandles();
-		return;
-	}
-
-	// 正式装备统一走 stack-aware 回收。
-	// 这样不管是右键卸下、替换旧装备，还是别的正式装备移除语义，
-	// 只要最终进入“正式装备槽正在回收这件装备授予结果”这一步，就会对可堆叠 GE 按层处理。
-	SlotEntry.GrantedHandles.TakeFromAbilitySystemStackAware(AbilitySystem);
+	SlotEntry.ResetRuntimeState();
 }
 
 const UAOFormalEquipmentInstance* UAOFormalEquipmentManagerComponent::ResolveFormalEquipmentInstance(const UAOInventoryItemInstance* InventoryItemInstance) const

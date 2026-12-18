@@ -14,7 +14,7 @@ AAOEnemyBotController::AAOEnemyBotController()
 
 void AAOEnemyBotController::SetSenseResultActor_Implementation(AActor* SenseResultActor)
 {
-	FocusActor = SenseResultActor;
+	// 交给统一入口判断能否接收目标，并同步注视方向。
 	SetCurrentTarget(SenseResultActor);
 }
 

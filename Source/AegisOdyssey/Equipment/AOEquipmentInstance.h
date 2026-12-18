@@ -36,15 +36,16 @@ public:
 	UFUNCTION(BlueprintPure, Category = Equipment)
 	inline TArray<AActor*> GetSpawnedActors() const { return SpawnedActors; }
 
+	/** 在持有者的目标网格上生成并挂接装备实体，使其模型握点与装备定义的掌位对齐。 */
 	virtual void SpawnEquipmentActors(const TArray<FAOEquipmentSpawnedConfig> SpawnConfigList);
 	virtual void DestoryEquipmentActors();
 
-	virtual void OnEquiped();
-	virtual void OnUnEquiped();
+	virtual void OnEquiped(APawn* OwnerPawn);
+	virtual void OnUnEquiped(APawn* OwnerPawn);
 
-	virtual UAOInventoryManagerComponent* FindTargetInventoryManager() const override;
+	virtual void BeginHeldUse(APawn* UserPawn) override;
+	virtual void EndHeldUse(APawn* UserPawn) override;
 	virtual bool CanUseFromInventory(const FAOInventoryEntry& InventoryEntry, APawn* UserPawn) const override;
-	virtual bool TryUseFromInventory(FAOInventoryEntry& InventoryEntry, APawn* UserPawn, int32& OutConsumeCount) override;
 
 private:
 	UFUNCTION()
@@ -54,21 +55,23 @@ private:
 	void OnRep_SpawnedActors();
 
 protected:
-	virtual void SetItemDef(TSubclassOf<UAOInventoryItemDefinition> InDef) override;
-	void ApplyEquipmentFeatureActions();
-	void RemoveEquipmentFeatureActions();
-	void PlayEquipAnimation();
-	void PlayUnEquipAnimation();
-	void TryPlayEquipmentAnimation(UAnimMontage* MontageToPlay, const FGameplayTag& AbilityInputTag) const;
+	void ApplyEquipmentFeatureActions(APawn* OwnerPawn);
+	void RemoveEquipmentFeatureActions(APawn* OwnerPawn);
+	void PlayEquipAnimation(APawn* OwnerPawn);
+	void PlayUnEquipAnimation(APawn* OwnerPawn);
+	void TryPlayEquipmentAnimation(APawn* OwnerPawn, UAnimMontage* MontageToPlay, const FGameplayTag& AbilityInputTag) const;
 
 protected:
-	UPROPERTY(ReplicatedUsing = OnRep_Instigator)
+	// 本次装备的可选发起者。调用方可通过 SetInstigator 指定，蓝图可以查询，物品转给其他持有者时不沿用。
+	UPROPERTY(NonPIEDuplicateTransient, ReplicatedUsing = OnRep_Instigator)
 	TObjectPtr<UObject> Instigator;
 
-	UPROPERTY(ReplicatedUsing = OnRep_SpawnedActors)
+	// 当前角色身上的装备实体。装备与卸下负责维护，存入容器的物品不再持有这些场景引用。
+	UPROPERTY(NonPIEDuplicateTransient, ReplicatedUsing = OnRep_SpawnedActors)
 	TArray<TObjectPtr<AActor>> SpawnedActors;
 
-	UPROPERTY(Transient)
+	// 当前装备期间已应用的功能及释放信息。原角色卸下时处理，交给其他角色时必须能够重新应用。
+	UPROPERTY(Transient, NonPIEDuplicateTransient)
 	TArray<FAOEquipmentFeatureActionRuntimeData> ActiveFeatureActionRuntimeData;
 
 protected:

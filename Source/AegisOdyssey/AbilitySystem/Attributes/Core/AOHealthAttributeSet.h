@@ -48,6 +48,7 @@ protected:
 	void OnRep_MaxHealth(const FGameplayAttributeData& OldValue);
 
 	virtual bool PreGameplayEffectExecute(struct FGameplayEffectModCallbackData& Data) override;
+	// 完成伤害或治疗结算，并让战斗结果订阅方读取伤害的施加者、承受者和实际来源。
 	virtual void PostGameplayEffectExecute(const struct FGameplayEffectModCallbackData& Data) override;
 
 	virtual void PreAttributeBaseChange(const FGameplayAttribute& Attribute, float& NewValue) const override;

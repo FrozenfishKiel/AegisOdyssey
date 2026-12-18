@@ -8,6 +8,7 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STC_AIDecisionValueInRange)
 
+// 先按配置读取分数或次数，再比较整数闭区间。找不到指标时保留原失败语义。
 bool FSTC_AIDecisionValueInRange::TestCondition(FStateTreeExecutionContext& Context) const
 {
 	const FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -18,14 +19,14 @@ bool FSTC_AIDecisionValueInRange::TestCondition(FStateTreeExecutionContext& Cont
 		return false ^ bInvert;
 	}
 
-	float Value = 0.0f;
+	int32 Value = 0;
 	switch (InstanceData.ValueType)
 	{
 	case EAOAIDecisionValueType::IntentDesire:
 	case EAOAIDecisionValueType::IntentScore:
 	{
-		float Desire = 0.0f;
-		float Score = 0.0f;
+		int32 Desire = 0;
+		int32 Score = 0;
 		const bool bHasMetrics = DecisionComponent->GetIntentRuntimeMetrics(InstanceData.IntentTag, Desire, Score);
 		if (!bHasMetrics)
 		{
@@ -36,7 +37,7 @@ bool FSTC_AIDecisionValueInRange::TestCondition(FStateTreeExecutionContext& Cont
 		break;
 	}
 	case EAOAIDecisionValueType::RepeatedIntentCount:
-		Value = static_cast<float>(DecisionComponent->GetRepeatedIntentCount());
+		Value = DecisionComponent->GetRepeatedIntentCount();
 		break;
 	default:
 		return false ^ bInvert;
@@ -44,8 +45,8 @@ bool FSTC_AIDecisionValueInRange::TestCondition(FStateTreeExecutionContext& Cont
 
 	// 这个 Condition 现在不再写死 Attack / Strafe 这类分支，
 	// 而是统一按 Tag 去查询任意意图的运行时数据。
-	const float MinValue = FMath::Min(InstanceData.MinValue, InstanceData.MaxValue);
-	const float MaxValue = FMath::Max(InstanceData.MinValue, InstanceData.MaxValue);
+	const int32 MinValue = FMath::Min(InstanceData.MinValue, InstanceData.MaxValue);
+	const int32 MaxValue = FMath::Max(InstanceData.MinValue, InstanceData.MaxValue);
 	const bool bInRange = Value >= MinValue && Value <= MaxValue;
 	return bInRange ^ bInvert;
 }

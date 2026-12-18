@@ -15,7 +15,9 @@ UENUM(BlueprintType)
 enum class EAOAIInventoryUseCommandType : uint8
 {
 	InventorySearch UMETA(DisplayName = "Inventory Search"),
-	QuickBarSlot UMETA(DisplayName = "QuickBar Slot")
+	QuickBarSlot UMETA(DisplayName = "QuickBar Slot"),
+	// 在玩家物品栏中按语义寻找道具，再选择匹配的格子。
+	QuickBarSearch UMETA(DisplayName = "QuickBar Search")
 };
 
 USTRUCT(BlueprintType)
@@ -23,8 +25,7 @@ struct FAOAIInventoryItemQuery
 {
 	GENERATED_BODY()
 
-	// 这里是给后续决策层预留的高层语义位。
-	// 首版执行层不解释这个字段，只负责把它沿着命令边界传下去。
+	// 想找的物品用途。搜索时用它匹配物品定义上的语义标签，空标签表示不限制用途。
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Config")
 	FGameplayTag SemanticTag;
 
@@ -54,7 +55,7 @@ struct FAOAIInventoryUseCommand
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Config")
 	TArray<TSubclassOf<UAOInventoryComponent>> AllowedInventoryComponentClasses;
 
-	// 只有在 InventorySearch 模式下，这组硬约束才会参与解析。
+	// InventorySearch 和 QuickBarSearch 都用这些条件匹配物品。
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Config")
 	FAOAIInventoryItemQuery ItemQuery;
 

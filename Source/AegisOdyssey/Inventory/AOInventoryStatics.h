@@ -56,14 +56,17 @@ struct FAOInventoryReceiveBatch
 	}
 };
 
+// 拾取、采集或制造发放一批物品时，预检和提交都先尝试目标 Actor 的快捷栏，再按优先级查找其余容器。
+// 选中的一个库存组件接收整批物品，写入槽位并发布获得消息。单独枚举候选容器时按优先级排序。
 UCLASS()
 class AEGISODYSSEY_API UAOInventoryStatics : public UBlueprintFunctionLibrary
 {
 	GENERATED_BODY()
 
 public:
-	// 统一库存接收入口：判断 Actor 身上的某个库存组件能否完整接收这一批物品。
-	static bool CanActorFullyAcceptInventoryBatch(const AActor* TargetActor, const FAOInventoryReceiveBatch& ReceiveBatch);
+	// 判断角色能否整批接收。失败时可查询是否有容器能放下整批、仅因超重而拒绝。
+	static bool CanActorFullyAcceptInventoryBatch(const AActor* TargetActor, const FAOInventoryReceiveBatch& ReceiveBatch,
+		bool* bOutOverweight = nullptr);
 
 	// 统一库存接收入口：按库存组件顺序寻找第一个能完整接收整批物品的组件并正式入库。
 	static bool TryAddInventoryBatchToActor(AActor* TargetActor, const FAOInventoryReceiveBatch& ReceiveBatch);

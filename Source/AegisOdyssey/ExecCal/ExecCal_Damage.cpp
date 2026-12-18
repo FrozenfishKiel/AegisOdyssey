@@ -84,48 +84,20 @@ void UExecCal_Damage::Execute_Implementation(
 	const bool bWasParried = SourceEffectContext->GetWasParried();
 	const bool bHitInvulnerability = SourceEffectContext->GetHitInvulnerability();
 
-	float DamageMultiplier = 1.0f;
+	// 防御已在命中时确定。后续能力即便退出举防，仍按当时的结果对暴击后的伤害乘一次倍率。
+	const UAOCharacterCombatManagerComponent* CombatManager = TargetAvatar->FindComponentByClass<UAOCharacterCombatManagerComponent>();
+	const FAOCombatDefenseConfig DefaultDefense;
+	const FAOCombatDefenseConfig& Defense = CombatManager ? CombatManager->GetDefenseConfig() : DefaultDefense;
+	const bool bCanDealHealthDamage = !bWasParried && !bHitInvulnerability;
+	float DamageMultiplier = 0.0f;
 	float RequestedHitStaminaDamage = 0.0f;
-	bool bCanDealHealthDamage = !bWasParried && !bHitInvulnerability;
-
-	if (AAOCharacter* TargetCharacter = Cast<AAOCharacter>(TargetAvatar))
+	if (bCanDealHealthDamage)
 	{
-		if (UAOCharacterCombatManagerComponent* CombatManager = TargetCharacter->FindComponentByClass<UAOCharacterCombatManagerComponent>())
+		DamageMultiplier = bWasBlocked ? FMath::Clamp(Defense.PartialBlockDamageMultiplier, 0.01f, 0.99f) : 1.0f;
+		if (CombatManager)
 		{
-			if (bWasBlocked)
-			{
-				RequestedHitStaminaDamage = CombatManager->GetBlockStaminaDamage();
-				DamageMultiplier = TargetASC->HasMatchingGameplayTag(FGameplayTag::RequestGameplayTag(TEXT("Ability.Block.Blocking")))
-					? 0.0f
-					: CombatManager->GetPartialBlockDamageMultiplier();
-			}
-			else
-			{
-				RequestedHitStaminaDamage = CombatManager->GetHitStaminaDamage();
-			}
+			RequestedHitStaminaDamage = bWasBlocked ? Defense.BlockStaminaDamage : Defense.HitStaminaDamage;
 		}
-	}
-
-	if (bWasBlocked && !TargetASC->HasMatchingGameplayTag(FGameplayTag::RequestGameplayTag(TEXT("Ability.Block.Blocking"))))
-	{
-		DamageMultiplier = 0.35f;
-		if (AAOCharacter* TargetCharacter = Cast<AAOCharacter>(TargetAvatar))
-		{
-			if (UAOCharacterCombatManagerComponent* CombatManager = TargetCharacter->FindComponentByClass<UAOCharacterCombatManagerComponent>())
-			{
-				DamageMultiplier = CombatManager->GetPartialBlockDamageMultiplier();
-			}
-		}
-	}
-
-	if (!bCanDealHealthDamage)
-	{
-		DamageMultiplier = 0.0f;
-		RequestedHitStaminaDamage = 0.0f;
-	}
-	else if (!bWasBlocked && RequestedHitStaminaDamage <= 0.0f)
-	{
-		RequestedHitStaminaDamage = 0.0f;
 	}
 
 	UE_LOG(
@@ -193,31 +165,11 @@ void UExecCal_Damage::Execute_Implementation(
 	}
 	FinalDamageDone *= DamageMultiplier;
 
-	float ResolvedHitStaminaDamage = 0.0f;
-	if (RequestedHitStaminaDamage > 0.0f)
-	{
-		ResolvedHitStaminaDamage = RequestedHitStaminaDamage;
-
-		const float OldStamina = TargetASC->GetNumericAttribute(UAOCombatAttributeSet::GetStaminaAttribute());
-		TargetASC->ApplyModToAttribute(
-			UAOCombatAttributeSet::GetStaminaAttribute(),
-			EGameplayModOp::Additive,
-			-ResolvedHitStaminaDamage);
-		const float NewStamina = TargetASC->GetNumericAttribute(UAOCombatAttributeSet::GetStaminaAttribute());
-
-		UE_LOG(
-			LogAegisOdysseyCombatTrace,
-			Warning,
-			TEXT("[CombatTrace][ExecCal] Apply stamina damage. Target=%s Requested=%.2f OldStamina=%.2f NewStamina=%.2f"),
-			*GetNameSafe(TargetAvatar),
-			ResolvedHitStaminaDamage,
-			OldStamina,
-			NewStamina);
-
-	}
-
+	// 余额不足时只记录真正扣掉的韧性。受击强度仍按这一击的冲击计算，避免同一招因对手余额低而变轻。
+	const float ResolvedHitStaminaDamage = UAOCombatAttributeSet::SpendAvailable(
+		*TargetASC, UAOCombatAttributeSet::GetStaminaAttribute(), RequestedHitStaminaDamage);
 	SourceEffectContext->SetResolvedHitStaminaDamage(ResolvedHitStaminaDamage);
-	const float ResolvedHitReactStrength = FinalDamageDone + ResolvedHitStaminaDamage * 3.0f;
+	const float ResolvedHitReactStrength = FinalDamageDone + FMath::Max(0.0f, RequestedHitStaminaDamage) * 3.0f;
 	SourceEffectContext->SetResolvedHitReactStrength(ResolvedHitReactStrength);
 
 	UE_LOG(

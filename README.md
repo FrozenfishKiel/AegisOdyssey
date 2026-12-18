@@ -1,6 +1,8 @@
 # AegisOdyssey
 
-AegisOdyssey 是一个基于 Unreal Engine 5.6 的第三人称动作 RPG 项目。这个仓库现在承载的已经不只是一个能跑起来的角色 Demo，而是在 `CommonGame/CommonUI + GAS + StateTree + GameFeatures + MVVM` 这套基础设施上，逐步把角色、战斗、库存、装备、交互、采集、制造、技能和 AI 串成一条比较完整的运行时主链。对第一次进仓库的人来说，最重要的不是把所有目录都扫一遍，而是先知道项目到底在解决什么问题、哪些目录是主线、每个系统的真相层放在哪里。
+AegisOdyssey 是一款融合第三人称 ARPG 战斗与生存玩法的中世纪奇幻游戏。在刀剑与元素魔法并存的世界里，玩家可以自由安排 AI 同伴的工作，也可以带上他们并肩作战。详见[游戏背景与核心玩法](Docs/Knowledge/GAME_VISION.md)。
+
+项目基于 Unreal Engine 5.8，使用 `CommonGame/CommonUI + GAS + StateTree + GameFeatures + MVVM` 串联角色、战斗、库存、装备、交互、采集、制造、技能和 AI。
 
 从当前配置看，项目默认启动地图是 `/Game/Levels/TestMap`，默认游戏模式是 `/Game/Games/Mode/BP_AOMainGameMode`，默认 `GameInstance` 是 `BP_AOGameInstance`，这些入口可以先从 [Config/DefaultEngine.ini](Config/DefaultEngine.ini)、[AegisOdyssey.uproject](AegisOdyssey.uproject)、[Source/AegisOdyssey/GameModes](Source/AegisOdyssey/GameModes) 和 [Source/AegisOdyssey/System](Source/AegisOdyssey/System) 对起来看。本文里出现的文件和目录路径全部都是仓库相对路径，不依赖任何本机目录结构，直接按仓库根目录展开即可。源码层面最值得先抓住的三个入口是 [Source/AegisOdyssey/Character/AOCharacter.h](Source/AegisOdyssey/Character/AOCharacter.h)、[Source/AegisOdyssey/GameModes/AOGameMode.h](Source/AegisOdyssey/GameModes/AOGameMode.h) 和 [Docs/Knowledge](Docs/Knowledge)，前两个告诉你角色和玩法框架怎么接，后一个告诉你项目已经把哪些系统沉淀成了可复用的“项目地图”。
 

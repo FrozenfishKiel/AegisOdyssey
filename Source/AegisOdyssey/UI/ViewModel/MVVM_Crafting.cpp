@@ -10,6 +10,7 @@ namespace MVVMCraftingPrivate
 {
 	FText BuildRecipeBlockReasonText(EAOCraftingRecipeBlockReason InBlockReason)
 	{
+		// 给制造详情显示对象实际拒绝的原因，避免空间不足误报缺料。
 		switch (InBlockReason)
 		{
 		case EAOCraftingRecipeBlockReason::None:
@@ -20,6 +21,10 @@ namespace MVVMCraftingPrivate
 			return FText::FromString(TEXT("尚未解锁"));
 		case EAOCraftingRecipeBlockReason::MissingMaterials:
 			return FText::FromString(TEXT("材料不足"));
+		case EAOCraftingRecipeBlockReason::OutputFull:
+			return FText::FromString(TEXT("成品区空间不足"));
+		case EAOCraftingRecipeBlockReason::Unavailable:
+			return FText::FromString(TEXT("当前无法操作"));
 		case EAOCraftingRecipeBlockReason::QueueFull:
 			return FText::FromString(TEXT("制造队列已满"));
 		default:
@@ -59,6 +64,7 @@ UAOCraftingComponent* UMVVM_Crafting::GetObservedCraftingComponent() const
 
 void UMVVM_Crafting::RefreshObservationData()
 {
+	// 清空上一份快照，再从当前会话的制造来源取得配方、队列和请求结果，最后统一通知各个界面。
 	RecipeList.Reset();
 	QueueList.Reset();
 	QueueSlotCount = 0;
@@ -76,18 +82,15 @@ void UMVVM_Crafting::RefreshObservationData()
 		LastCraftRequestFeedback = LastCraftRequestResult.FeedbackText;
 		bHasCraftRequestFeedback = !LastCraftRequestFeedback.IsEmpty();
 
-		if (SelectedRecipeRowName.IsValid())
+		// 关闭熔炉会立即切回随身配方。先用当前可见列表确认选中项仍在，避免拿旧行名查另一张表。
+		if (!SelectedRecipeRowName.IsNone() && RecipeList.ContainsByPredicate([this](const auto& Entry)
+			{ return Entry.RecipeRowName == SelectedRecipeRowName; }))
 		{
-			if (!CraftingComponent->BuildRecipeDetailViewData(SelectedRecipeRowName, SelectedRecipeDetail))
-			{
-				SelectedRecipeRowName = NAME_None;
-			}
-		}
-
-		if (!SelectedRecipeRowName.IsValid() && !RecipeList.IsEmpty())
-		{
-			SelectedRecipeRowName = RecipeList[0].RecipeRowName;
 			CraftingComponent->BuildRecipeDetailViewData(SelectedRecipeRowName, SelectedRecipeDetail);
+		}
+		else
+		{
+			SelectedRecipeRowName = NAME_None;
 		}
 	}
 	else
@@ -181,7 +184,8 @@ float UMVVM_Crafting::GetQueueEntryRemainingSeconds(const FAOCraftingQueueEntryV
 {
 	if (QueueEntry.State != EAOCraftingQueueEntryViewState::Active)
 	{
-		return QueueEntry.ResolvedDurationSeconds;
+		// 暂停时服务器时间仍在走，按中断那一刻的比例计算剩余时间。
+		return QueueEntry.ResolvedDurationSeconds * (1.f - QueueEntry.SavedProgress);
 	}
 
 	if (QueueEntry.ExpectedFinishServerWorldTimeSeconds <= 0.0f)
@@ -197,7 +201,8 @@ float UMVVM_Crafting::GetQueueEntryProgressRatio(const FAOCraftingQueueEntryView
 	const float TotalDurationSeconds = FMath::Max(KINDA_SMALL_NUMBER, QueueEntry.ResolvedDurationSeconds);
 	if (QueueEntry.State != EAOCraftingQueueEntryViewState::Active)
 	{
-		return 0.0f;
+		// 等操作员或等库存空间时，进度条不应继续倒计时或清零。
+		return QueueEntry.SavedProgress;
 	}
 
 	const float RemainingSeconds = GetQueueEntryRemainingSeconds(QueueEntry);

@@ -27,9 +27,8 @@ public:
 	// 菜单要响应 Escape 关闭与其他键盘交互，因此这层必须允许拿到键盘焦点。
 	UAOInventoryItemContextMenuWidget(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
-	// 每次菜单被重新打开时，按当前 ViewModel 快照刷新显示。
-	// 它是菜单可重入场景下的统一刷新入口，负责把最新显示态重新投影到当前 Widget。
-	void InitializeForInventorySlot();
+	// 打开或复用当前物品的操作菜单，收起悬停提示并接管键盘焦点。
+	void OpenMenu(UMVVM_InventoryItemContextMenu* InViewModel);
 
 	// 注入当前菜单对应的 ViewModel。
 	// 菜单本体不自己查库存数据，只消费外部已经组好的菜单快照。
@@ -140,10 +139,6 @@ private:
 	// 确保动作项子 Widget 池至少有指定数量。
 	// 这里只做实例复用和扩容，不在 C++ 里定义任何按钮、文本或交互样式细节。
 	void EnsureActionEntryPoolSize(int32 RequiredEntryCount);
-
-	// 把菜单请求时记录的屏幕绝对坐标，转换成当前玩家屏幕根 Widget 的本地坐标。
-	// 同时应用鼠标右侧偏移和边缘回收，保证菜单尽量稳定地出现在鼠标右侧且不飞出屏幕。
-	FVector2D ResolveMenuCanvasPosition() const;
 
 	// 注册到 MVVM 视图时使用的固定 ViewModel 名称。
 	// 蓝图如果要通过 MVVM View 拿菜单 ViewModel，需要和这个名字保持一致，否则绑定会拿不到对象。

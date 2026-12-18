@@ -38,6 +38,7 @@ class AEGISODYSSEY_API UAOEquipmentFeatureAction_AddComponents : public UAOEquip
 	GENERATED_BODY()
 
 public:
+	// 按装备定义授予组件。只登记本端创建的实例，卸下装备时由创建方负责回收。
 	virtual void ActivateForEquipment(UAOEquipmentInstance* EquipmentInstance, AActor* TargetActor, FAOEquipmentFeatureActionRuntimeData& RuntimeData) const override;
 	virtual void DeactivateForEquipment(UAOEquipmentInstance* EquipmentInstance, AActor* TargetActor, FAOEquipmentFeatureActionRuntimeData& RuntimeData) const override;
 

@@ -11,6 +11,36 @@
 #include "AegisOdyssey/SkillSystem/Components/AOSkillComponent.h"
 #include "MVVM_HUD.generated.h"
 
+// 本地玩家的生存属性快照，供 HUD 一次刷新三个读数。
+USTRUCT(BlueprintType)
+struct FAOHUDSurvivalStatus
+{
+	GENERATED_BODY()
+
+	// 当前携带物品的总重，以千克显示在底部负重格。
+	UPROPERTY(BlueprintReadOnly, Category = "AO|HUD")
+	float CarryWeightKg = 0.f;
+
+	// GAS 当前允许携带的重量，以千克显示并用作负重填充的分母。
+	UPROPERTY(BlueprintReadOnly, Category = "AO|HUD")
+	float MaxCarryWeightKg = 0.f;
+
+	// 0 到 100 的饱食程度，供 HUD 显示剩余百分比。
+	UPROPERTY(BlueprintReadOnly, Category = "AO|HUD")
+	float Satiety = 0.f;
+
+	// 0 到 100 的水分程度，供 HUD 显示剩余百分比。
+	UPROPERTY(BlueprintReadOnly, Category = "AO|HUD")
+	float Hydration = 0.f;
+
+	// 本地玩家已绑定生存属性时为真，HUD 据此区分尚未初始化和实际耗尽。
+	UPROPERTY(BlueprintReadOnly, Category = "AO|HUD")
+	bool bAvailable = false;
+
+	// 逐项比较 HUD 读数，让 FieldNotify 只分发有变化的快照。
+	bool operator==(const FAOHUDSurvivalStatus& Other) const = default;
+};
+
 class AAOPlayerController;
 class AAOPlayerState;
 class UAOAbilitySystem;
@@ -113,11 +143,13 @@ public:
 public:
 	// 以下是一组保留给现有 HUD 绑定的兼容接口。
 	// 资源条数值真相已经开始同步给 CombatResources 子 ViewModel，这里后续只作为过渡层保留。
+	// 生命属性变化时更新 HUD 镜像，并通知玩家血条刷新填充和数值。
 	void SetHealth(float InHealth);
 
 	UFUNCTION(BlueprintPure)
 	float GetHealth() const { return Health; }
 
+	// 生命上限变化时更新 HUD 镜像，并通知玩家血条刷新比例和数值中的上限。
 	void SetMaxHealth(float InMaxHealth);
 
 	UFUNCTION(BlueprintPure)
@@ -127,7 +159,12 @@ public:
 	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|ViewModel")
 	float GetHealthPercent() const;
 
+	// 玩家血条刷新时读取当前生命和上限，生成可本地化的整数读数。上限未就绪时返回空文本。
+	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|ViewModel")
+	FText GetHealthReadout() const;
+
 public:
+	// 体力上限变化时写入 HUD 镜像，让体力条重新读取比例和读数。
 	void SetMaxVigor(float InMaxVigor);
 
 	UFUNCTION(BlueprintPure)
@@ -137,9 +174,14 @@ public:
 	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|ViewModel")
 	float GetVigorPercent() const;
 
+	// 体力条刷新时返回当前体力和上限的可本地化整数读数。上限未就绪时返回空文本。
+	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|ViewModel")
+	FText GetVigorReadout() const;
+
 	UFUNCTION(BlueprintPure)
 	float GetVigor() const { return Vigor; }
 
+	// 体力消耗或恢复时同步 HUD 镜像，并通知体力条刷新填充和读数。
 	void SetVigor(float InVigor);
 
 public:
@@ -158,12 +200,16 @@ public:
 	void SetMaxStamina(float InMaxStamina);
 
 public:
-	// 交互入口观察数据。
-	void SetInteractionOptions(const TArray<FInteractionOption>& InInteractionOptions);
+	// 接收本地能力已经排稳的列表和焦点。滚轮切换只通知焦点变化。
+	void SetInteractionOptions(const TArray<FInteractionOption>& InInteractionOptions, int32 SelectedIndex);
+
+	// 返回当前展示列表内的焦点位置，网络请求不得使用这个下标。
+	int32 GetSelectedInteractionIndex() const { return SelectedInteractionIndex; }
 
 	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|Interaction")
 	const TArray<FInteractionOption>& GetInteractionOptions() const { return InteractionOptions; }
 
+	// 提供玩家真正选中的操作，列表空时返回空选项。
 	UFUNCTION(BlueprintPure, FieldNotify, Category = "AO|Interaction")
 	FInteractionOption GetPrimaryInteractionOption() const;
 
@@ -219,15 +265,19 @@ public:
 	void ClearPendingInventoryAcquisitionList();
 
 public:
+	// 客户端收到 HUD 生命镜像时通知玩家血条重新读取填充比例和数值。
 	UFUNCTION()
 	void OnRep_Health();
 
+	// 客户端收到 HUD 生命上限镜像时通知玩家血条刷新比例和上限读数。
 	UFUNCTION()
 	void OnRep_MaxHealth();
 
+	// 客户端收到体力上限时通知现有体力条刷新比例和读数。
 	UFUNCTION()
 	void OnRep_MaxVigor();
 
+	// 客户端收到当前体力时通知现有体力条刷新比例和读数。
 	UFUNCTION()
 	void OnRep_Vigor();
 
@@ -238,12 +288,13 @@ public:
 	void OnRep_MaxStamina();
 
 protected:
-	// 初始化 HUD 聚合根下的子 ViewModel。
-	// 后续再拆更多战斗 UI 数据块时，也应从这里继续扩，而不是在外部零散创建。
+	// HUD 初始化或补齐观察源时创建缺失的子 ViewModel。
+	// 重复调用时复用现有实例，让已建立的 UI 绑定继续指向同一份数据。
 	void EnsureChildViewModels();
 
 	// 把 HUD 常驻资源条需要的 ASC 属性监听统一挂载到当前观察源上。
 	// 这个绑定必须支持切源重绑和重复初始化去重，否则 HUD 初始化链多次探测时会积累重复回调。
+	// 绑定 HUD 观察的战斗与生存属性，切换 ASC 时释放上一组委托。
 	void BindAttributeDelegates();
 
 	// 解绑上一份 ASC 属性监听。
@@ -258,9 +309,15 @@ protected:
 		const TFunction<void(float)>& ApplyValue);
 
 public:
+	// 供刚挂载的 HUD 填充首帧，已有快照时可以直接显示，无需等待属性再次变化。
+	const FAOHUDSurvivalStatus& GetSurvivalStatus() const;
+
 	// 显式初始化 HUD 聚合根下的子 ViewModel。
 	// 不在 UObject 构造阶段创建子对象，避免 Outer 仍在构造中时触发运行时断言。
 	void InitializeChildViewModels();
+
+	// 从当前 ASC 读出最新负重、饱食和水分，每次变更通知 HUD 一次。
+	void RefreshSurvivalStatus();
 
 	// 根据当前观察源快照刷新本地玩家的战斗状态 ViewModel。
 	// 这里统一把 ASC 标签和最近一次本地相关结果翻译成 UI 可直接绑定的状态字段。
@@ -268,6 +325,10 @@ public:
 
 private:
 	// 以下是常驻 HUD 数值状态。
+	// 当前玩家的生存属性显示快照，在 ASC 变动时通知 HUD 底部状态行。
+	UPROPERTY(BlueprintReadOnly, FieldNotify, meta = (AllowPrivateAccess))
+	FAOHUDSurvivalStatus SurvivalStatus;
+
 	UPROPERTY(ReplicatedUsing = OnRep_Health, BlueprintReadOnly, FieldNotify, Getter, meta = (AllowPrivateAccess))
 	float Health = 0.0f;
 
@@ -286,8 +347,12 @@ private:
 	UPROPERTY(ReplicatedUsing = OnRep_MaxStamina, BlueprintReadOnly, FieldNotify, Getter, meta = (AllowPrivateAccess))
 	float MaxStamina = 0.0f;
 
+	// 本地交互列表快照，能力推送变化，HUD 按分组展示。关闭能力时同步清空。
 	UPROPERTY(BlueprintReadOnly, FieldNotify, meta = (AllowPrivateAccess))
 	TArray<FInteractionOption> InteractionOptions;
+
+	// 当前快照中的选中行，由能力按操作身份确定，供 HUD 定位按键提示。
+	int32 SelectedInteractionIndex = INDEX_NONE;
 
 	// 技能栏槽位观察快照。
 	UPROPERTY(BlueprintReadOnly, FieldNotify, meta = (AllowPrivateAccess))

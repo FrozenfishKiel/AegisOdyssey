@@ -6,6 +6,7 @@
 #include "AOHUDViewModelComponent.h"
 #include "AegisOdyssey/UI/AIDebug/SAOAIDecisionDebugPanel.h"
 #include "Components/GameFrameworkComponentManager.h"
+#include "Engine/Canvas.h"
 #include "Engine/GameViewportClient.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -44,6 +45,38 @@ void AAOHUD::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	UGameFrameworkComponentManager::RemoveGameFrameworkComponentReceiver(this);
 	
 	Super::EndPlay(EndPlayReason);
+}
+
+void AAOHUD::DrawHUD()
+{
+	// 引擎在画布可用时调用此入口。保留原有的 HUD 绘制和蓝图回调，再按角色与鼠标光标状态决定是否绘制准心。
+	Super::DrawHUD();
+	const APlayerController* PlayerController = GetOwningPlayerController();
+	if (!PlayerController || !PlayerController->GetPawn() || PlayerController->ShouldShowMouseCursor())
+	{
+		return;
+	}
+
+	// 使用当前玩家画布的中心对齐镜头。按画布短边选择整数像素倍率，细线在高分辨率下也能分辨。
+	const FVector2D Center(Canvas->SizeX * 0.5, Canvas->SizeY * 0.5);
+	const float PixelScale = FMath::Max(1, FMath::RoundToInt(FMath::Min(Canvas->SizeX, Canvas->SizeY) / 1080.f));
+	const FBox2D Arms[] = {
+		{FVector2D(-9, -1), FVector2D(-4, 1)},
+		{FVector2D(4, -1), FVector2D(9, 1)},
+		{FVector2D(-1, -9), FVector2D(1, -4)},
+		{FVector2D(-1, 4), FVector2D(1, 9)},
+	};
+
+	// 每段先画半透明暗边，再画白线。暗边在亮景里提供对比，中央留空让玩家看清正对的小物件。
+	const FLinearColor Edge(0.02f, 0.02f, 0.02f, 0.65f);
+	const FLinearColor Stroke(1.f, 0.97f, 0.91f, 0.9f);
+	for (const FBox2D& Arm : Arms)
+	{
+		const FVector2D Position = Center + Arm.Min * PixelScale;
+		const FVector2D Size = Arm.GetSize() * PixelScale;
+		DrawRect(Edge, Position.X - PixelScale, Position.Y - PixelScale, Size.X + 2 * PixelScale, Size.Y + 2 * PixelScale);
+		DrawRect(Stroke, Position.X, Position.Y, Size.X, Size.Y);
+	}
 }
 
 void AAOHUD::SetAIDebugPanelEnabledForWorld(UWorld* World, bool bEnabled)

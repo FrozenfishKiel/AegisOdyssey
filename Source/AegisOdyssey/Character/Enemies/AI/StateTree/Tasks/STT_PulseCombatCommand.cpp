@@ -1,6 +1,11 @@
 #include "STT_PulseCombatCommand.h"
 
+#include "AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/AOMeleeWeaponTrace.h"
+
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/Character/AOHeroComponent.h"
+#include "AegisOdyssey/Character/Enemies/AI/Decision/AOAIDecisionComponent.h"
+#include "AegisOdyssey/Equipment/AOWeaponManagerComponent.h"
 #include "AIController.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
@@ -55,6 +60,11 @@ EStateTreeRunStatus FSTT_PulseCombatCommand::EnterState(FStateTreeExecutionConte
 	// 至于预输入、连招窗口和 ASC 如何消费这次输入，全部交给既有输入链处理。
 	if (InstanceData.bSendImmediatelyOnEnter)
 	{
+		const auto* Decision = UAOAIDecisionComponent::FindAIDecisionComponent(CommandTarget);
+		if (InstanceData.InputTag == AOGameplayTags::Input_LightAttack && Decision && Decision->GetCombatFacts().WeaponThreat.ContactSeconds >= 0.0f)
+		{
+			return EStateTreeRunStatus::Failed;
+		}
 		InstanceData.bLastPulseSucceeded = SendPulse(Context);
 		if (!InstanceData.bLastPulseSucceeded)
 		{
@@ -79,6 +89,9 @@ EStateTreeRunStatus FSTT_PulseCombatCommand::EnterState(FStateTreeExecutionConte
 	return EStateTreeRunStatus::Running;
 }
 
+// 推进当前状态的计时，先处理结束条件。按键到点时，有决策组件的普攻读取欲望和目标位置。
+// 欲望不够、反击影响仍在或失去攻击机会时跳过本次按键，下个节拍仍可重估。其余输入按原配置发送。
+// 路由失败才让任务失败。成功输入由角色原有的战斗窗口决定能否接成连招。
 EStateTreeRunStatus FSTT_PulseCombatCommand::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -109,6 +122,34 @@ EStateTreeRunStatus FSTT_PulseCombatCommand::Tick(FStateTreeExecutionContext& Co
 		return EStateTreeRunStatus::Running;
 	}
 
+	InstanceData.TimeUntilNextPulse = GetRandomizedDelay(InstanceData.PulseIntervalMin, InstanceData.PulseIntervalMax);
+	if (InstanceData.InputTag == AOGameplayTags::Input_LightAttack)
+	{
+		const AActor* Attacker = ResolveCommandTarget(Context);
+		const UAOAIDecisionComponent* Decision = UAOAIDecisionComponent::FindAIDecisionComponent(Attacker);
+		if (Decision)
+		{
+			const FAOAIDecisionCombatFacts& Facts = Decision->GetCombatFacts();
+			const AActor* Target = Facts.CurrentTarget;
+			const FAOAIDecisionIntentRuntimeState* Attack = Decision->GetIntentRuntimeStates().Find(AOGameplayTags::AI_Intent_Attack);
+			const FVector ToTarget = IsValid(Target) ? Target->GetActorLocation() - Attacker->GetActorLocation() : FVector::ZeroVector;
+			// 连按重新读取当前装备的起手区间。朝向用控制器的瞄准方向，挥剑中的身体可能还停在上一刀。
+			const bool bInReach = Facts.bHasTarget && IsValid(Target) && FAOMeleeWeaponTrace::IsInAttackDistance(*Attacker, *Target);
+			const APawn* Pawn = Cast<APawn>(Attacker);
+			const AController* Controller = Pawn ? Pawn->GetController() : nullptr;
+			const double AimYaw = Controller ? Controller->GetControlRotation().Yaw : Attacker->GetActorRotation().Yaw;
+			const bool bFacing = FVector::DotProduct(ToTarget, FRotator(0.0, AimYaw, 0.0).Vector()) > 0.0;
+			if (Facts.WeaponThreat.ContactSeconds >= 0.0f || !Attack || Attack->Desire <= 0 || Attack->HitExchangeDesire < 0 || !bInReach || !bFacing
+				|| !UAOWeaponManagerComponent::FindEquippedWeapon(Attacker))
+			{
+				InstanceData.bLastPulseSucceeded = false;
+				UE_LOG(LogStateTree, Verbose, TEXT("Light attack follow-up skipped. Reach=%d Facing=%d Desire=%d HitExchange=%d Contact=%.3f"),
+					bInReach, bFacing, Attack ? Attack->Desire : 0, Attack ? Attack->HitExchangeDesire : 0, Facts.WeaponThreat.ContactSeconds);
+				return EStateTreeRunStatus::Running;
+			}
+		}
+	}
+
 	InstanceData.bLastPulseSucceeded = SendPulse(Context);
 	if (!InstanceData.bLastPulseSucceeded)
 	{
@@ -120,7 +161,6 @@ EStateTreeRunStatus FSTT_PulseCombatCommand::Tick(FStateTreeExecutionContext& Co
 		return EStateTreeRunStatus::Succeeded;
 	}
 
-	InstanceData.TimeUntilNextPulse = GetRandomizedDelay(InstanceData.PulseIntervalMin, InstanceData.PulseIntervalMax);
 	return EStateTreeRunStatus::Running;
 }
 

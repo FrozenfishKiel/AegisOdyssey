@@ -16,6 +16,9 @@ class AEGISODYSSEY_API UAOContainerInventoryComponent : public UAOInventoryCompo
 public:
 	UAOContainerInventoryComponent(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
+	// 为新生成的掉落容器准备独立的物品实例及额外返还物。只写尚未开放的空容器，失败由生成方撤销容器。
+	bool InitializeDrop(const TArray<FAOInventoryEntry>& Contents, const FAOInventoryReceiveBatch& Overflow);
+
 protected:
 	// 在服务端初始化容器默认槽位。
 	virtual void BeginPlay() override;

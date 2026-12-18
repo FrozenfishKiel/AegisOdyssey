@@ -17,7 +17,7 @@ struct FSTT_RunEQSSelectLocationInstanceData
 
 	// 可选的 Querier 绑定。
 	// 如果不显式绑定，就优先回退到 Controller 的 Pawn，其次回退到 StateTree Owner。
-	UPROPERTY(EditAnywhere, Category = "Input")
+	UPROPERTY(EditAnywhere, Category = "Input", meta = (Optional))
 	TObjectPtr<AActor> QuerierActor = nullptr;
 
 	UPROPERTY(EditAnywhere, Category = "Config")

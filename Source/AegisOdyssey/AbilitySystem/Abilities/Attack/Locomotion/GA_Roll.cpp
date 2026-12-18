@@ -2,6 +2,7 @@
 
 
 #include "GA_Roll.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "NativeGameplayTags.h"
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
@@ -17,6 +18,12 @@
 UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_Ability_Roll_Cooldown, "Ability.Roll.Cooldown");
 
 static const FGameplayTagContainer RollCooldownTags(TAG_Ability_Roll_Cooldown);
+
+UGA_Roll::UGA_Roll(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
+}
 
 void UGA_Roll::CancelAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateCancelAbility)
@@ -188,12 +195,12 @@ void UGA_Roll::OnMontageBlendedOut()
 
 void UGA_Roll::OnMontageInterrupted()
 {
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }
 
 void UGA_Roll::OnMontageCancelled()
 {
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }
 
 void UGA_Roll::SelectDirectionalMontage()
@@ -312,12 +319,20 @@ void UGA_Roll::SelectDirectionalMontage()
 void UGA_Roll::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
 {
+	// 动画任务可能在取消通知中先结束能力，GAS 随后还会请求结束。已结束或正在结束时跳过重复清理。
+	// 有效请求负责释放本次翻滚任务和动画引用。
+	if (!IsActive() || !IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+
 	if (MontageTask)
 	{
 		// 能力结束时一定要回收 MontageTask，避免旧任务残留继续回调。
 		MontageTask->EndTask();
-		Montage = nullptr;
+		MontageTask = nullptr;
 	}
+	Montage = nullptr;
 
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }

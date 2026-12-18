@@ -2,6 +2,10 @@
 
 
 #include "AOHUDLayout.h"
+#include "AOMap.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SOverlay.h"
+#include "Components/ProgressBar.h"
 
 #include "Input/CommonUIInputTypes.h"
 #include "AOHUD.h"
@@ -10,6 +14,7 @@
 #include "CommonUIExtensions.h"
 #include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/Interaction/AOInteractionSessionComponent.h"
+#include "AegisOdyssey/Crafting/Components/AOCraftingComponent.h"
 #include "AegisOdyssey/Interaction/Session/AOInteractionSessionModel.h"
 #include "AegisOdyssey/UI/ViewModel/MVVM_ItemHoverTooltip.h"
 #include "AegisOdyssey/UI/Widgets/HUD/AOItemHoverTooltipWidget.h"
@@ -22,7 +27,19 @@ UAOHUDLayout::UAOHUDLayout(const FObjectInitializer& InObjectInitializer)
 
 void UAOHUDLayout::NativeOnInitialized()
 {
+	// 输入跟随 CommonUI 当前活动层，打开菜单后不把选点点击送给角色。
 	Super::NativeOnInitialized();
+
+	RegisterUIActionBinding(FBindUIActionArgs(FUIActionTag::ConvertChecked(AOGameplayTags::UI_ACTION_MAP),
+		false, FSimpleDelegate::CreateWeakLambda(this, [this]
+		{
+			UCommonUIExtensions::PushContentToLayer_ForPlayer(GetOwningLocalPlayer(), AOGameplayTags::UI_LAYER_MENU, UAOMapMenu::StaticClass());
+		})));
+	RegisterUIActionBinding(FBindUIActionArgs(FUIActionTag::ConvertChecked(AOGameplayTags::UI_ACTION_MARK_POSITION),
+		false, FSimpleDelegate::CreateWeakLambda(this, [this]
+		{
+			if (MiniMap) MiniMap->MarkAim();
+		})));
 
 	RegisterUIActionBinding(FBindUIActionArgs(
 		FUIActionTag::ConvertChecked(AOGameplayTags::UI_ACTION_ESCAPE),
@@ -36,6 +53,81 @@ void UAOHUDLayout::NativeOnInitialized()
 
 	EnsureItemHoverTooltipWidget();
 	BindInteractionSessionComponent();
+}
+
+TSharedRef<SWidget> UAOHUDLayout::RebuildWidget()
+{
+	// 先让蓝图建立原有控件树。实机才需要取景，右上角为罗盘伸出底图的尖角保留空间。
+	const TSharedRef<SWidget> HUD = Super::RebuildWidget();
+	if (IsDesignTime() || !GetOwningPlayer()) return HUD;
+	if (!MiniMap) MiniMap = CreateWidget<UAOMapView>(GetOwningPlayer());
+	MiniMap->SetVisibility(ESlateVisibility::HitTestInvisible);
+	return SNew(SOverlay).Visibility(EVisibility::SelfHitTestInvisible)
+		+ SOverlay::Slot()[HUD]
+		+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(0, 46, 46, 0)
+		[SNew(SBox).WidthOverride(228).HeightOverride(228).Visibility(EVisibility::HitTestInvisible)[MiniMap->TakeWidget()]];
+}
+
+void UAOHUDLayout::NativeConstruct()
+{
+	Super::NativeConstruct();
+	if (!SurvivalStatusRow)
+	{
+		return;
+	}
+
+	// 游戏 HUD 挂载可能早于 ASC 就绪。先订阅持久的 ViewModel，再用已有快照设置首帧。
+	UMVVM_HUD* ViewModel = GetHUDViewModel();
+	SurvivalStatusSource = ViewModel;
+	const UE::FieldNotification::FFieldId Field = UMVVM_HUD::FFieldNotificationClassDescriptor::SurvivalStatus;
+	if (ViewModel)
+	{
+		SurvivalStatusChangedHandle = ViewModel->AddFieldValueChangedDelegate(
+			Field, INotifyFieldValueChanged::FFieldValueChangedDelegate::CreateUObject(this, &ThisClass::UpdateSurvivalStatus));
+	}
+	UpdateSurvivalStatus(ViewModel, Field);
+}
+
+void UAOHUDLayout::NativeDestruct()
+{
+	// 只移除自己的订阅，避免重新挂载后同一属性变更刷新多次。
+	if (UMVVM_HUD* ViewModel = SurvivalStatusSource.Get())
+	{
+		ViewModel->RemoveFieldValueChangedDelegate(
+			UMVVM_HUD::FFieldNotificationClassDescriptor::SurvivalStatus, SurvivalStatusChangedHandle);
+	}
+	SurvivalStatusChangedHandle.Reset();
+	SurvivalStatusSource.Reset();
+	Super::NativeDestruct();
+}
+
+void UAOHUDLayout::UpdateSurvivalStatus(UObject* Source, UE::FieldNotification::FFieldId /*FieldId*/)
+{
+	const UMVVM_HUD* ViewModel = Cast<UMVVM_HUD>(Source);
+	const FAOHUDSurvivalStatus* Status = ViewModel ? &ViewModel->GetSurvivalStatus() : nullptr;
+	const bool bHasStats = Status && Status->bAvailable;
+	SurvivalStatusRow->SetVisibility(bHasStats ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
+	if (!bHasStats)
+	{
+		return;
+	}
+
+	// 负重填充表达已占用容量。没有可用上限时保持空底板，超出上限时保持满格。
+	if (CarryWeightMeter)
+	{
+		const float Capacity = Status->MaxCarryWeightKg;
+		CarryWeightMeter->SetPercent(Capacity > 0.f ? FMath::Clamp(Status->CarryWeightKg / Capacity, 0.f, 1.f) : 0.f);
+	}
+
+	// 饱食和水分属性范围为 0 到 100，图标填充需要对应的 0 到 1 比例。
+	if (SatietyMeter)
+	{
+		SatietyMeter->SetPercent(FMath::Clamp(Status->Satiety / 100.f, 0.f, 1.f));
+	}
+	if (HydrationMeter)
+	{
+		HydrationMeter->SetPercent(FMath::Clamp(Status->Hydration / 100.f, 0.f, 1.f));
+	}
 }
 
 void UAOHUDLayout::BindInteractionSessionComponent()
@@ -98,6 +190,13 @@ void UAOHUDLayout::HandleInventoryMenuAction()
 
 void UAOHUDLayout::HandleCurrentInteractionSessionChanged(UAOInteractionSessionModel* NewSessionModel)
 {
+	if (const APawn* Pawn = GetOwningPlayerPawn())
+	{
+		if (UAOCraftingComponent* Crafting = Pawn->FindComponentByClass<UAOCraftingComponent>())
+		{
+			Crafting->OnCraftingObservationChanged.Broadcast();
+		}
+	}
 	// UI 的打开行为发生在玩家客户端，但 push 什么界面由对象侧会话决定。
 	if (!NewSessionModel)
 	{

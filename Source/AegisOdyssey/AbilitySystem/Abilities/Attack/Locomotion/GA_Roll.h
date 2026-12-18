@@ -152,6 +152,10 @@ UCLASS()
 class AEGISODYSSEY_API UGA_Roll : public UAOGameplayAbility
 {
 	GENERATED_BODY()
+
+public:
+	UGA_Roll(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+
 protected:
 	// 以下是标准 Ability 生命周期入口。
 	// 这一版翻滚的关键增强点是：正式接入体力成本，并配合无敌帧窗口进入战斗系统语义。
@@ -160,6 +164,7 @@ protected:
 	virtual bool CheckCost(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, OUT FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
 	virtual void ApplyCost(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) const override;
+	// 翻滚正常结束或被取消时，释放该次翻滚的动画任务和引用。
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
 	virtual void ApplyCooldown(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) const override;
 	virtual const FGameplayTagContainer* GetCooldownTags() const override;

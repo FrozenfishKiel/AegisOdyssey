@@ -2,6 +2,8 @@
 
 
 #include "AOGameplayAbility.h"
+#include "AegisOdyssey/AOGameplayTags.h"
+#include "AegisOdyssey/AOStateTags.h"
 #include "AegisOdyssey/AbilitySystem/AOAbilitySystem.h"
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "AegisOdyssey/Character/AOHeroComponent.h"
@@ -114,14 +116,25 @@ bool UAOGameplayAbility::CanActivateAbility(const FGameplayAbilitySpecHandle Han
 		return false;
 	}
 
-	if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags))
+	// StateTree and gameplay events can activate actions directly, outside ProcessAbilityInput.
+	if (GetAssetTags().HasTag(AOGameplayTags::Ability_Behavior_InterruptibleByCombat)
+		&& !GetAssetTags().HasTag(AOGameplayTags::Ability_Behavior_InterruptibleByCombat_Reaction))
 	{
-		return false;
+		static const FGameplayTagContainer ControlStates = FGameplayTagContainer::CreateFromArray(TArray<FGameplayTag>{
+			AOStateTags::State_Combat_HitReact_Light, AOStateTags::State_Combat_HitReact_Heavy,
+			AOStateTags::State_Combat_Parried, AOStateTags::State_Combat_Broken});
+		const FGameplayTagContainer& OwnedTags = ActorInfo->AbilitySystemComponent->GetOwnedGameplayTags();
+		if (OwnedTags.HasAny(ControlStates))
+		{
+			if (OptionalRelevantTags)
+			{
+				OptionalRelevantTags->AppendTags(OwnedTags.Filter(ControlStates));
+			}
+			return false;
+		}
 	}
 
-	//@TODO Possibly remove after setting up tag relationships
-	UAOAbilitySystem* LyraASC = CastChecked<UAOAbilitySystem>(ActorInfo->AbilitySystemComponent.Get());
-	return true;
+	return Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags);
 }
 
 void UAOGameplayAbility::ActivateAbility(const FGameplayAbilitySpecHandle Handle,

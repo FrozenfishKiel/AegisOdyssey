@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "AegisOdyssey/Equipment/Formal/AOFormalEquipmentTypes.h"
-#include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryUI.h"
+#include "AegisOdyssey/UI/Common/Inventory/AOInventorySlotBase.h"
 #include "Input/Reply.h"
 #include "AOFormalEquipmentSlotUI.generated.h"
 
@@ -15,7 +15,7 @@ class UImage;
 class UTextBlock;
 
 UCLASS(Abstract, Blueprintable)
-class AEGISODYSSEY_API UAOFormalEquipmentSlotUI : public UAOInventoryUI
+class AEGISODYSSEY_API UAOFormalEquipmentSlotUI : public UAOInventorySlotBase
 {
 	GENERATED_BODY()
 
@@ -25,9 +25,11 @@ public:
 	virtual bool NativeOnDrop(const FGeometry& InGeometry, const FDragDropEvent& InDragDropEvent, UDragDropOperation* InOperation) override;
 
 	UFUNCTION(BlueprintCallable, Category = "AO|FormalEquipment UI")
+	// 绑定装备部位及所属库存，清除复用前的物品与选择。
 	void SetObservedSlotData(int32 InObservedSlotIndex, EAOFormalEquipmentSlotType InFormalSlotType, UAOInventoryComponent* InSourceContainer);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|FormalEquipment UI")
+	// 按装备投影刷新部位显示与本格选择所用的实例。
 	void SetObservedSlotEntry(const FAOInventoryEntry& InObservedSlotEntry);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|FormalEquipment UI")
@@ -70,22 +72,19 @@ public:
 	bool RequestEquipDraggedSourceSlotToThisFormalSlot(UAOInventoryComponent* InSourceContainer, int32 InSourceSlotIndex);
 
 protected:
+	// 继承物品格的批量操作，单件穿戴物用卸下替代使用。
 	virtual TArray<FAOInventoryItemContextAction> BuildInventoryItemContextActions(
 		UAOInventoryComponent* SourceInventory,
 		int32 SourceSlotIndex,
-		UAOInventoryItemInstance* ItemInstance) const;
+		UAOInventoryItemInstance* Item) const override;
 
+	// 交给装备管理器卸下单件，其余操作交回公共菜单。
 	virtual bool ExecuteInventoryItemContextAction(
 		const FAOInventoryItemContextAction& Action,
 		UAOInventoryComponent* SourceInventory,
 		int32 SourceSlotIndex,
-		UAOInventoryItemInstance* ItemInstance,
-		FName CraftingRecipeRowName = NAME_None);
-
-	virtual bool ResolveInventoryItemContextMenuRequest(
-		UAOInventoryComponent*& OutSourceInventory,
-		int32& OutSourceSlotIndex,
-		UAOInventoryItemInstance*& OutItemInstance) const override;
+		UAOInventoryItemInstance* Item,
+		FName CraftingRecipeRowName = NAME_None) override;
 
 	virtual const UAOInventoryItemDefinition* ResolveHoverTooltipItemDefinition() const override;
 	virtual void HandleFormalEquipmentSlotUpdated(bool bHasValidItem);
@@ -107,8 +106,6 @@ protected:
 	UPROPERTY(BlueprintReadWrite, meta = (BindWidgetOptional))
 	TObjectPtr<UTextBlock> ItemNameText = nullptr;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AO|FormalEquipment UI")
-	int32 Index = INDEX_NONE;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AO|FormalEquipment UI")
 	int32 ObservedSlotIndex = INDEX_NONE;
@@ -119,8 +116,6 @@ protected:
 	UPROPERTY(BlueprintReadOnly, Category = "AO|FormalEquipment UI")
 	FText FormalSlotDisplayName;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AO|FormalEquipment UI|DragDrop")
-	TObjectPtr<UAOInventoryComponent> SourceContainer = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AO|FormalEquipment UI")
 	FAOInventoryEntry ObservedSlotEntry;

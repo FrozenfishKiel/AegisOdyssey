@@ -77,6 +77,8 @@ bool UAOHealthAttributeSet::PreGameplayEffectExecute(struct FGameplayEffectModCa
 	return true;
 }
 
+// 结算生命属性变化。伤害分支读取原始施加者和实际效果来源，广播命中结果，
+// 再派发命中表现；普通命中可触发受击，成功格挡保留举防。扣血或治疗后清空暂存，并通知生命变化。
 void UAOHealthAttributeSet::PostGameplayEffectExecute(const struct FGameplayEffectModCallbackData& Data)
 {
 	Super::PostGameplayEffectExecute(Data);
@@ -132,7 +134,8 @@ void UAOHealthAttributeSet::PostGameplayEffectExecute(const struct FGameplayEffe
 		CombatResultMessage.bWasBlocked = SourceEffectContext->GetWasBlocked();
 		CombatResultMessage.bWasParried = SourceEffectContext->GetWasParried();
 		CombatResultMessage.bHitInvulnerability = SourceEffectContext->GetHitInvulnerability();
-		CombatResultMessage.Instigator = Cast<AActor>(Message.Instigator.Get());
+		// 投射物等效果来源可能不是攻击者。交手归属用原始施加者，EffectCauser 仍保留实际来源。
+		CombatResultMessage.Instigator = Instigator;
 		CombatResultMessage.Target = Cast<AActor>(Message.Target.Get());
 		CombatResultMessage.EffectCauser = Data.EffectSpec.GetEffectContext().GetEffectCauser();
 		CombatResultMessage.CueTag = SourceEffectContext->GetWasBlocked()
@@ -143,6 +146,7 @@ void UAOHealthAttributeSet::PostGameplayEffectExecute(const struct FGameplayEffe
 		CombatResultMessage.WeaponTag = SourceEffectContext->GetWeaponTag();
 		CombatResultMessage.DamageTypeTags = SourceEffectContext->GetDamageTypeTags();
 		CombatResultMessage.HealthDamage = FinalDamage;
+		CombatResultMessage.StaminaDamage = SourceEffectContext->GetResolvedHitStaminaDamage();
 		if (const FHitResult* ContextHitResult = SourceEffectContext->GetHitResult())
 		{
 			CombatResultMessage.HitResult = *ContextHitResult;
@@ -185,7 +189,6 @@ void UAOHealthAttributeSet::PostGameplayEffectExecute(const struct FGameplayEffe
 				}
 			}
 
-			//TargetASC->ExecuteGameplayCue(CombatResultMessage.CueTag, CueParameters);
 			// 命中确认后的武器攻击表现从这里统一续接，避免再额外开一套命中后表现入口。
 			FAOAttackEffectProfileRuntime::DispatchTrigger(
 				FAOAttackEffectProfileRuntime::ResolveProfileFromEffectContext(*SourceEffectContext),
@@ -193,6 +196,7 @@ void UAOHealthAttributeSet::PostGameplayEffectExecute(const struct FGameplayEffe
 				TargetASC,
 				CueParameters);
 
+			// 格挡保留上方的命中反馈和下方的扣血。按本击结算的格挡结果跳过硬直，防止受击能力取消举防。
 			if (FinalDamage > KINDA_SMALL_NUMBER
 				&& !SourceEffectContext->GetWasBlocked()
 				&& !SourceEffectContext->GetWasParried()

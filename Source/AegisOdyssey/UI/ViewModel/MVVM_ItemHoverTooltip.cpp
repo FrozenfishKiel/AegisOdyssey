@@ -13,10 +13,11 @@ UMVVM_ItemHoverTooltip::UMVVM_ItemHoverTooltip(const FObjectInitializer& ObjectI
 void UMVVM_ItemHoverTooltip::ShowTooltip(
 	const UAOInventoryItemDefinition* ItemDefinition,
 	const FVector2D& InScreenSpacePosition,
-	const UObject* SourceToken)
+	const UObject* SourceToken,
+	bool bInHasContextActions,
+	float InSourceWidth)
 {
-	// Tooltip 的正式输入只认 Definition。
-	// 这里不关心它来自背包、快捷栏、正式装备还是制造材料条目。
+	// 无效来源不能留住上一格的提示。有效来源先交接操作状态，再从定义填入内容并通知整卡刷新。
 	if (ItemDefinition == nullptr || SourceToken == nullptr)
 	{
 		ForceHideTooltip();
@@ -24,6 +25,8 @@ void UMVVM_ItemHoverTooltip::ShowTooltip(
 	}
 
 	ActiveSourceToken = SourceToken;
+	bHasContextActions = bInHasContextActions;
+	SourceWidth = InSourceWidth;
 	SetScreenSpacePosition(InScreenSpacePosition);
 	SetItemDisplayName(!ItemDefinition->DisplayName.IsNone() ? FText::FromName(ItemDefinition->DisplayName) : FText::GetEmpty());
 	SetItemDescription(ItemDefinition->Description);
@@ -120,8 +123,9 @@ void UMVVM_ItemHoverTooltip::SetScreenSpacePosition(const FVector2D& InScreenSpa
 
 void UMVVM_ItemHoverTooltip::ResetDisplay()
 {
-	// 关闭 Tooltip 时统一清空整份显示快照，
-	// 避免 Widget 复用时残留上一条物品的数据。
+	// 先撤掉本次操作提示，再清空物品和位置。控件淡出时仍可沿用它已经排好的最后一帧。
+	bHasContextActions = false;
+	SourceWidth = 0.f;
 	SetItemDisplayName(FText::GetEmpty());
 	SetItemDescription(FText::GetEmpty());
 	SetItemIconBrush(FSlateBrush());

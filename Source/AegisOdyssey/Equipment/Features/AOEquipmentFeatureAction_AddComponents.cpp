@@ -9,6 +9,7 @@
 
 void UAOEquipmentFeatureAction_AddComponents::ActivateForEquipment(UAOEquipmentInstance* EquipmentInstance, AActor* TargetActor, FAOEquipmentFeatureActionRuntimeData& RuntimeData) const
 {
+	// 装备与角色都在场时，先按定义筛选本端要授予的组件，跳过无法加载的配置。
 	if (EquipmentInstance == nullptr || TargetActor == nullptr)
 	{
 		return;
@@ -27,12 +28,20 @@ void UAOEquipmentFeatureAction_AddComponents::ActivateForEquipment(UAOEquipmentI
 			continue;
 		}
 
+		// 手持物通知和组件复制到达的先后顺序不固定。由服务器授予且会复制的组件只在权威端创建，
+		// 否则客户端会多出一棵订阅输入的动作树。仅客户端授予的组件仍按定义在本地创建。
+		if (!TargetActor->HasAuthority() && Entry.bServerComponent && ComponentClass->GetDefaultObject<UActorComponent>()->GetIsReplicated())
+		{
+			continue;
+		}
+
 		const EGameFrameworkAddComponentFlags AdditionFlags = static_cast<EGameFrameworkAddComponentFlags>(Entry.AdditionFlags);
 		if (!CanAddComponent(TargetActor, ComponentClass, AdditionFlags))
 		{
 			continue;
 		}
 
+		// 通过重复检查后只记录本次实际添加的组件。已经开局的角色需要补启动尚未运行的装备树。
 		if (UActorComponent* AddedComponent = TargetActor->AddComponentByClass(ComponentClass, false, FTransform::Identity, false))
 		{
 			RuntimeData.AddedComponents.Add(AddedComponent);

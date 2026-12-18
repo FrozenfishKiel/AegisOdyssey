@@ -5,6 +5,11 @@
 
 #include "AegisOdyssey/Character/AOHeroComponent.h"
 #include "AegisOdyssey/Character/AOInputBufferComponent.h"
+#include "AegisOdyssey/AOGameplayTags.h"
+#include "AegisOdyssey/AOStateTags.h"
+#include "AbilitySystemBlueprintLibrary.h"
+#include "AbilitySystemComponent.h"
+#include "Abilities/GameplayAbility.h"
 #include "StateTreeEvents.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOCombatStateTree)
@@ -98,10 +103,34 @@ void UAOCombatStateTree::FullReset()
 	InstanceData.Reset();
 }
 
+// 先区分防御意图：松手由 ASC 通知现有能力收招，持续按住在攻击期间不另起格挡。
+// 新的举防请求须先通过现有能力的激活条件；不满足时保留当前树状态，避免先丢失连招再启动失败。
+// 其余输入保持原标签和载荷发送，仍由武器配置决定连招、取消和输入窗口。
 void UAOCombatStateTree::CallStateTreeToSentEvent(const FGameplayTag InTargetTag, const EInputType InInputType)
 {
-	// Hero 的 Press 会在按住期间持续广播。
-	// 这里不改 Hero 发送职责，而是在 StateTree 消费侧统一把“同一次按住”收敛成一次命令。
+	if (InTargetTag == AOGameplayTags::Input_Block)
+	{
+		UAbilitySystemComponent* ASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(GetOwner());
+		if (InInputType == EInputType::Release || !ASC
+			|| (InInputType == EInputType::Trigger && ASC->HasMatchingGameplayTag(AOStateTags::State_Combat_Combating)))
+		{
+			return;
+		}
+		bool bCanStartDefense = false;
+		for (const FGameplayAbilitySpec& Spec : ASC->GetActivatableAbilities())
+		{
+			if (Spec.Ability && Spec.Ability->GetAssetTags().HasTagExact(InTargetTag) && !Spec.IsActive()
+				&& Spec.Ability->CanActivateAbility(Spec.Handle, ASC->AbilityActorInfo.Get()))
+			{
+				bCanStartDefense = true;
+				break;
+			}
+		}
+		if (!bCanStartDefense)
+		{
+			return;
+		}
+	}
 	UE_LOG(LogStateTree, Verbose, TEXT("CallStateTreeToSentEvent: Tag=%s, InputType=%d"), *InTargetTag.ToString(), (int32)InInputType);
 	FStateTreeEvent Event;
 	

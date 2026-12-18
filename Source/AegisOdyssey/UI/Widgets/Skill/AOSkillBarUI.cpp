@@ -9,9 +9,36 @@
 #include "AegisOdyssey/UI/AOHUDViewModelComponent.h"
 #include "AegisOdyssey/UI/ViewModel/MVVM_HUD.h"
 #include "Components/PanelWidget.h"
+#include "Components/SizeBox.h"
+#include "Components/WrapBox.h"
 #include "EnhancedInputSubsystems.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOSkillBarUI)
+
+void UAOSkillBarUI::NativePreConstruct()
+{
+	Super::NativePreConstruct();
+
+	// 只在选择单列且蓝图使用换行容器时调整布局。其他实例继续使用各自的蓝图布局。
+	UWrapBox* WrapBox = Cast<UWrapBox>(SkillSlotContainer);
+	if (!bStackSlotsVertically || !WrapBox)
+	{
+		return;
+	}
+
+	// 槽位按创建顺序向下排。解除自动换列，让列高由槽位数量和间距决定。
+	WrapBox->SetOrientation(Orient_Vertical);
+	WrapBox->SetExplicitWrapSize(true);
+	WrapBox->SetWrapSize(TNumericLimits<float>::Max());
+	WrapBox->SetInnerSlotPadding(FVector2D(0.0, 12.0));
+
+	// 清除原横排的固定尺寸，让主 HUD 的右侧锚点按整列内容尺寸定位。
+	if (USizeBox* SizeBox = Cast<USizeBox>(WrapBox->GetParent()))
+	{
+		SizeBox->ClearWidthOverride();
+		SizeBox->ClearHeightOverride();
+	}
+}
 
 void UAOSkillBarUI::NativeConstruct()
 {

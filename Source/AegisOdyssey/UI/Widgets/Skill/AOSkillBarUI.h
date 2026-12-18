@@ -21,6 +21,9 @@ class AEGISODYSSEY_API UAOSkillBarUI : public UAOInventoryUI
 	GENERATED_BODY()
 
 public:
+	// 控件预构建时应用该实例的布局设置，使 HUD 和背包可以共用同一套技能槽。
+	virtual void NativePreConstruct() override;
+
 	virtual void NativeConstruct() override;
 	virtual void NativeDestruct() override;
 
@@ -52,6 +55,10 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "AO|Skill UI")
 	TSubclassOf<UAOSkillSlotUI> SkillSlotClass;
+
+	// 技能栏当前实例是否采用单列布局。主 HUD 在蓝图中开启，预构建时按槽位顺序从上往下排。
+	UPROPERTY(EditAnywhere, Category = "AO|Skill UI")
+	bool bStackSlotsVertically = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "AO|Skill UI|DragDrop")
 	TObjectPtr<UAOInventoryComponent> SourceContainer = nullptr;

@@ -17,7 +17,7 @@ enum class EAOCombatResultType : uint8
 	// 正式生命伤害结果。
 	Damage UMETA(DisplayName = "Damage"),
 
-	// 完全格挡成立，本次命中未进入生命伤害尾链。
+	// 格挡成立，本次命中按格挡倍率结算生命伤害。
 	Blocked UMETA(DisplayName = "Blocked"),
 
 	// 命中打在无敌帧上，当前方案下视为无效命中。
@@ -27,7 +27,8 @@ enum class EAOCombatResultType : uint8
 	Parry UMETA(DisplayName = "Parry"),
 
 	// 韧性被打空后的正式破韧结果。
-	Broken UMETA(DisplayName = "Broken")
+	Broken UMETA(DisplayName = "Broken"),
+	PerfectDodge UMETA(DisplayName = "Perfect Dodge")
 };
 
 UENUM(BlueprintType)
@@ -71,7 +72,7 @@ struct FAOCombatResultMessage
 	EAOCombatFloatingTextType FloatingTextType = EAOCombatFloatingTextType::None;
 
 	// 是否建议显示提示字。
-	// 例如完全格挡、无敌命中这类当前方案下应明确为 false。
+	// 无敌命中不显示，格挡携带减伤后的伤害值。
 	UPROPERTY(BlueprintReadWrite, Category = "Combat")
 	bool bShouldDisplayFloatingText = false;
 

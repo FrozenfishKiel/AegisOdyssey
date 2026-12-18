@@ -10,6 +10,8 @@
 class AActor;
 class APlayerState;
 class UAIPerceptionComponent;
+class UAOTeamComponent;
+class UStateTree;
 class UObject;
 
 UENUM(BlueprintType)
@@ -32,7 +34,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "AO AI Player Controller")
 	void UpdateTeamAttitude(UAIPerceptionComponent* AIPerception);
 
-	ETeamAttitude::Type GetTeamAttitudeTowards(const AActor& Other) const;
+	// 当前指挥关系决定双方是否可以交战。相同控制器类的角色也可能属于不同队伍。
+	virtual ETeamAttitude::Type GetTeamAttitudeTowards(const AActor& Other) const override;
+
+	// 服务器确认征召或敌对后提交。传入空队伍表示恢复敌对，同帧只有最后一次请求生效。
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="AO|AI")
+	void RequestTeamChange(UAOTeamComponent* Team, UStateTree* WorkTree, FText DisplayName);
+
+	// 行为退出时撤销目标、导航、待处理输入和决策，中止长按和可打断动作。保留库存与装备，冷却按各能力原有规则结算。
+	void ClearBehaviorActions();
+
+	// 对派工路径的起步段检查刚倒下的资源，能安全绕开时补一个转折点，终点和到达条件不变。
+	virtual void FindPathForMoveRequest(const FAIMoveRequest& MoveRequest, FPathFindingQuery& Query, FNavPathSharedPtr& OutPath) const override;
 
 	EAIBotType GetBotType() const { return BotType; }
 	void SetBotType(EAIBotType InBotType) { BotType = InBotType; }
@@ -43,6 +56,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "AO AI Target")
 	AActor* GetCurrentTarget() const { return CurrentTarget.Get(); }
 
+	// 接收感知或行为树的目标。已入队的工作角色拒绝迟到的敌对目标。
 	UFUNCTION(BlueprintCallable, Category = "AO AI Target")
 	void SetCurrentTarget(AActor* NewTarget);
 
@@ -80,6 +94,7 @@ protected:
 	UFUNCTION()
 	void OnPlayerStateChangedTeam(UObject* TeamAgent, int32 OldTeam, int32 NewTeam);
 
+	// 角色销毁后结束本次接管，仅为仍待处理的控制器安排销毁或重生。
 	UFUNCTION()
 	void OnPawnDeath(AActor* DestroyedActor);
 
@@ -90,11 +105,21 @@ protected:
 	virtual void InitPlayerState() override;
 	virtual void CleanupPlayerState() override;
 	virtual void OnRep_PlayerState() override;
+	// 在旧 Pawn 失去能力上下文前退出行为、撤销待处理切换和目标。
 	virtual void OnUnPossess() override;
+	// 接管角色时取消旧的延迟销毁或重生，建立本次的死亡监听，再按角色配置启用行为。
 	virtual void OnPossess(APawn* InPawn) override;
 	virtual void GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
 
 private:
+	friend class UAOTeamComponent;
+
+	// 结束本次派工并恢复原敌人树。所属玩家离开时也从此处交还关卡角色。
+	void ReturnToHostileBehavior();
+
+	// 尚未执行的身份变更。把切换放在树的更新栈之外，换人或被后续请求覆盖时取消。
+	FTimerHandle PendingTeamChange;
+
 	UPROPERTY()
 	TObjectPtr<APlayerState> LastSeenPlayerState;
 

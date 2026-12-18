@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 #pragma once
 
@@ -6,7 +6,6 @@
 #include "AOGameplayAbility.h"
 #include "GA_PlayAnimationMontage.generated.h"
 
-class UAbilityTask_PlayAnimAndWait;
 class UAbilityTask_PlayMontageAndWait;
 /**
  * 
@@ -52,6 +51,7 @@ public:
 	UGA_PlayAnimationMontage(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags = nullptr, const FGameplayTagContainer* TargetTags = nullptr, FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	// 播放结束或被打断时只回收一次本次播放的动画任务和引用。
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
 protected:
 	UFUNCTION()
@@ -64,15 +64,10 @@ protected:
 	void OnMontageInterrupted();
 	UFUNCTION()
 	void OnMontageCancelled();
-	UFUNCTION()
-	void OnMovementInputDetected();
 private:
 	UPROPERTY()
 	UAnimMontage* Montage;
 	
 	UPROPERTY()
 	TObjectPtr<UAbilityTask_PlayMontageAndWait> PlayMontageAndWaitTask;
-	
-	UPROPERTY()
-	TObjectPtr<UAbilityTask_PlayAnimAndWait> PlayAnimAndWait;
 };

@@ -14,7 +14,7 @@ class AEGISODYSSEY_API UAOFormalEquipmentInstance : public UAOEquipmentInstance
 public:
 	UAOFormalEquipmentInstance(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
-	virtual UAOInventoryManagerComponent* FindTargetInventoryManager() const override;
+	virtual bool TryUseFromInventory(FAOInventoryEntry& InventoryEntry, APawn* UserPawn, int32& OutConsumeCount) override;
 	virtual bool CanUseFromInventory(const FAOInventoryEntry& InventoryEntry, APawn* UserPawn) const override;
 
 	const UAOFormalEquipmentDefinition* GetFormalEquipmentDefinition() const;

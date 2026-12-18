@@ -8,6 +8,7 @@
 #include "AegisOdyssey/Character/AOCombatHitPolicy.h"
 #include "AegisOdyssey/Character/AOHeroComponent.h"
 #include "GameplayAbilitySpec.h"
+#include "AOMeleeWeaponTrace.h"
 #include "GA_HeavyAttack.generated.h"
 
 class UAOWeaponDefinition;
@@ -15,7 +16,6 @@ class UAbilityTask_PlayMontageAndWait;
 class UAT_WaitMovementInput;
 class UAT_WaitRotateToDirection;
 class UAOWeaponInstance;
-class USceneComponent;
 
 USTRUCT(BlueprintType)
 struct FHeavyAttackTargetData : public FGameplayAbilityTargetData
@@ -94,15 +94,20 @@ class AEGISODYSSEY_API UGA_HeavyAttack : public UAOGameplayAbility
 public:
 	UGA_HeavyAttack(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
+	// 角色满足通用能力限制并装备了武器时，才允许尝试重击。
 	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayTagContainer* SourceTags = nullptr, const FGameplayTagContainer* TargetTags = nullptr,
 		FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
 
+	// 用当前武器执行本次重击请求。动作数据缺失或武器已变更时取消能力。
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
 
+	// 重击正常结束或被取消时，关闭命中窗口并释放该次攻击持有的任务。
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+
+	// 动画通知写入的伤害窗口标签。命中任务监听它的开关，并在窗口内采样武器。
 	UPROPERTY(EditAnywhere, BlueprintReadOnly)
 	FGameplayTag ListenAttackActionTag;
 
@@ -176,9 +181,6 @@ private:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HeavyAttack", meta = (AllowPrivateAccess = "true"))
 	float StartTime;
 
-	UPROPERTY()
-	TWeakObjectPtr<const UAOWeaponInstance> WeaponInstance;
-
 };
 
 UCLASS()
@@ -189,17 +191,21 @@ class AEGISODYSSEY_API UAT_WaitHeavyAttackCombatHit : public UAbilityTask
 public:
 	UAT_WaitHeavyAttackCombatHit(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
+	// 攻击开始时绑定当次武器与动画窗口，让后续采样只追踪这次挥动的网格。
 	virtual void Activate() override;
-	virtual void TickTask(float DeltaTime) override;
+	// 任务结束时同时解除通知与世界帧末采样，确保打断或卸装后不会继续结算。
 	virtual void OnDestroy(bool bInOwnerFinished) override;
 
 	UFUNCTION(BlueprintCallable, Category = "Ability|Tasks", meta = (HidePin = "OwningAbility", DefaultToSelf = "OwningAbility", BlueprintInternalUseOnly = "TRUE"))
 	static UAT_WaitHeavyAttackCombatHit* WaitCombatHit(UGA_HeavyAttack* OwningAbility, UAOWeaponInstance* WeaponInstance);
 
 private:
-	void ProcessHitsBatch();
-	void BeginHitWindow();
-	void EndHitWindow();
+	// 角色和装备完成本帧更新后，按当前打开的伤害窗口收集实体武器覆盖的目标并结算。
+	void SampleHitsAfterActorTick();
+	// 将单个动画伤害窗口的本帧碰撞汇入战斗结算，并登记该窗口已命中的目标。
+	void ProcessHitsBatch(TSet<TObjectKey<AActor>>& WindowTargets);
+	// 接收本角色动画的伤害窗口边界，匹配到当前攻击后更新对应伤害段。
+	void OnHitWindowChanged(const FAOMeleeWindowNotify& Notification);
 
 protected:
 	UPROPERTY()
@@ -208,17 +214,13 @@ protected:
 	TWeakObjectPtr<UGA_HeavyAttack> HeavyAttack;
 
 private:
-	UPROPERTY()
-	TArray<UStaticMeshComponent*> CacheStaticMeshComponents;
+	// 本次挥动的武器网格与窗口采样历史，由任务驱动，命中结果汇入同一批次。
+	FAOMeleeWeaponTrace WeaponTrace;
 
-	UPROPERTY()
-	TArray<USkeletalMeshComponent*> CacheSkeletalMeshComponents;
-	TMap<TObjectKey<USceneComponent>, FVector> PreviousTraceStartByComponent;
-	TMap<TObjectKey<USceneComponent>, FVector> PreviousTraceEndByComponent;
+	// 本次攻击在角色能力系统上的动画窗口订阅。任务结束时用它解除监听。
+	FDelegateHandle HitWindowChangedHandle;
 
 	TArray<FHitResult> HitResultPool;
 	TArray<AActor*> UniqueTargetsPool;
 	TMap<TObjectKey<AActor>, FHitResult> FirstHitResultByTargetPool;
-	TSet<TObjectKey<AActor>> HitTargetsInActiveWindow;
-	bool bWasHitWindowActiveLastTick = false;
 };

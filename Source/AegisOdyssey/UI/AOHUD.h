@@ -33,6 +33,9 @@ protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	//~End of AActor interface
+
+	/** 游戏 HUD 每帧绘制时，为正在操控角色的本地玩家标出镜头中心。 */
+	virtual void DrawHUD() override;
 protected:
 	UPROPERTY()
 	TObjectPtr<UAOHUDViewModelComponent> HUDViewModelComponent;

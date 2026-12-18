@@ -138,17 +138,27 @@ bool FMVVMItemHoverTooltipTracksLatestSourceTokenTest::RunTest(const FString& Pa
 	ItemDefinition->DisplayName = TEXT("Hover_Item");
 	ItemDefinition->Description = FText::FromString(TEXT("完整描述"));
 
-	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D(10.0f, 20.0f), SourceA);
+	// 同一物品可以出现在只读材料行和可操作的库存格。切换来源时连同提示一起更新。
+	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D(10.0f, 20.0f), SourceA, false);
+	TestFalse(TEXT("只读来源不提示右键"), TooltipViewModel->HasContextActions());
 	TestTrue(TEXT("显示后 Tooltip 应进入可见状态"), TooltipViewModel->IsTooltipVisible());
 	TestEqual(TEXT("Tooltip 应显示当前物品名"), TooltipViewModel->GetItemDisplayName().ToString(), FString(TEXT("Hover_Item")));
 	TestEqual(TEXT("Tooltip 应显示完整描述原文"), TooltipViewModel->GetItemDescription().ToString(), FString(TEXT("完整描述")));
 
-	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D(30.0f, 40.0f), SourceB);
+	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D(30.0f, 40.0f), SourceB, true, 80.f);
 	TooltipViewModel->HideTooltip(SourceA);
 
 	TestTrue(TEXT("旧来源离开时，不应误关掉已被新来源顶替的 Tooltip"), TooltipViewModel->IsTooltipVisible());
+	TestTrue(TEXT("旧来源离开不能清掉当前来源的右键提示"), TooltipViewModel->HasContextActions());
+	TestEqual(TEXT("当前物品格的宽度用于定位"), TooltipViewModel->GetSourceWidth(), 80.f);
+
+	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D::ZeroVector, SourceA, false);
+	TestFalse(TEXT("切回只读条目时不沿用上一格提示"), TooltipViewModel->HasContextActions());
+	TooltipViewModel->ShowTooltip(ItemDefinition, FVector2D::ZeroVector, SourceB, true, 80.f);
 
 	TooltipViewModel->HideTooltip(SourceB);
+	TestFalse(TEXT("收起物品卡后清除操作提示"), TooltipViewModel->HasContextActions());
+	TestEqual(TEXT("收起后不保留上一格的宽度"), TooltipViewModel->GetSourceWidth(), 0.f);
 	TestFalse(TEXT("当前活动来源离开时，Tooltip 应关闭"), TooltipViewModel->IsTooltipVisible());
 
 	return true;

@@ -3,6 +3,8 @@
 #include "AegisOdyssey/Character/Enemies/AI/AOAIInventoryRuntimeUseLibrary.h"
 
 #include "AegisOdyssey/Equipment/AOQuickBarComponent.h"
+#include "AegisOdyssey/Equipment/AOWeaponManagerComponent.h"
+#include "AegisOdyssey/Equipment/Weapons/AOWeaponInstance.h"
 #include "AegisOdyssey/Inventory/AOInventoryComponent.h"
 #include "AegisOdyssey/Inventory/AOInventoryItemDefinition.h"
 #include "AegisOdyssey/Inventory/AOInventoryItemInstance.h"
@@ -10,6 +12,7 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOAIInventoryRuntimeUseLibrary)
 
+// 先排除无角色的请求，再按命令的使用语义选择解析入口。未解析时保留空结果。
 bool UAOAIInventoryRuntimeUseLibrary::TryResolveUseCommand(APawn* UserPawn, const FAOAIInventoryUseCommand& Command, FAOAIResolvedInventoryUseTarget& OutResolvedTarget)
 {
 	OutResolvedTarget = FAOAIResolvedInventoryUseTarget();
@@ -22,6 +25,7 @@ bool UAOAIInventoryRuntimeUseLibrary::TryResolveUseCommand(APawn* UserPawn, cons
 	switch (Command.CommandType)
 	{
 	case EAOAIInventoryUseCommandType::InventorySearch:
+	case EAOAIInventoryUseCommandType::QuickBarSearch:
 		return TryResolveInventorySearchCommand(UserPawn, Command, OutResolvedTarget);
 
 	case EAOAIInventoryUseCommandType::QuickBarSlot:
@@ -32,22 +36,27 @@ bool UAOAIInventoryRuntimeUseLibrary::TryResolveUseCommand(APawn* UserPawn, cons
 	}
 }
 
+// 槽位解析写入单独的局部结果。执行入口初始化输出时，仍能读到本次解析的物品和槽位。
 bool UAOAIInventoryRuntimeUseLibrary::TryExecuteUseCommand(APawn* UserPawn, const FAOAIInventoryUseCommand& Command, FAOAIInventoryUseExecutionResult& OutExecutionResult)
 {
 	OutExecutionResult = FAOAIInventoryUseExecutionResult();
 
-	if (!TryResolveUseCommand(UserPawn, Command, OutExecutionResult.ResolvedTarget))
+	FAOAIResolvedInventoryUseTarget Target;
+	if (!TryResolveUseCommand(UserPawn, Command, Target))
 	{
 		return false;
 	}
 
-	return TryExecuteResolvedTarget(UserPawn, OutExecutionResult.ResolvedTarget, OutExecutionResult);
+	return TryExecuteResolvedTarget(UserPawn, Target, OutExecutionResult, Command.CommandType == EAOAIInventoryUseCommandType::QuickBarSearch);
 }
 
+// 先确认原物品仍在对应槽位。切栏沿用玩家入口，并且武器请求以实际装备结果为准。
+// 搜索到的直接使用命令沿用库存入口，由物品自己的使用规则返回结果。
 bool UAOAIInventoryRuntimeUseLibrary::TryExecuteResolvedTarget(
 	APawn* UserPawn,
 	const FAOAIResolvedInventoryUseTarget& ResolvedTarget,
-	FAOAIInventoryUseExecutionResult& OutExecutionResult)
+	FAOAIInventoryUseExecutionResult& OutExecutionResult,
+	bool bEnsureWeaponEquipped)
 {
 	OutExecutionResult = FAOAIInventoryUseExecutionResult();
 	OutExecutionResult.ResolvedTarget = ResolvedTarget;
@@ -66,9 +75,20 @@ bool UAOAIInventoryRuntimeUseLibrary::TryExecuteResolvedTarget(
 				return false;
 			}
 
-			QuickBarComponent->SetActivateIndex(ResolvedTarget.QuickBarSlotIndex);
-			OutExecutionResult.bSucceeded = true;
-			return true;
+			const FAOInventoryEntry* Entry = QuickBarComponent->GetInventoryEntryAtSlot(ResolvedTarget.QuickBarSlotIndex);
+			if (!Entry || Entry->Instance != ResolvedTarget.ItemInstance || !Entry->Instance)
+			{
+				return false;
+			}
+
+			const UAOWeaponInstance* Weapon = bEnsureWeaponEquipped ? Cast<UAOWeaponInstance>(Entry->Instance) : nullptr;
+			// 决策可能重复提交。当前武器已经就绪时重复选择会触发卸下，因此直接确认结果。
+			if (!Weapon || UAOWeaponManagerComponent::FindEquippedWeapon(UserPawn) != Weapon)
+			{
+				QuickBarComponent->SetActivateIndex(ResolvedTarget.QuickBarSlotIndex);
+			}
+			OutExecutionResult.bSucceeded = !Weapon || UAOWeaponManagerComponent::FindEquippedWeapon(UserPawn) == Weapon;
+			return OutExecutionResult.bSucceeded;
 		}
 
 		return false;
@@ -95,6 +115,7 @@ int32 UAOAIInventoryRuntimeUseLibrary::CountMatchingInventoryEntries(APawn* User
 	return ResolvedTargets.Num();
 }
 
+// 逐个检查允许的槽位及其物品。物品栏搜索和直接选格都返回切栏目标，其他库存返回直接使用目标。
 void UAOAIInventoryRuntimeUseLibrary::GatherMatchingInventoryTargets(
 	APawn* UserPawn,
 	const FAOAIInventoryUseCommand& Command,
@@ -111,6 +132,7 @@ void UAOAIInventoryRuntimeUseLibrary::GatherMatchingInventoryTargets(
 	// 这里会把显式搜索范围内的所有合法目标都展开出来，供决策层后续按具体 resolved target 逐个选择。
 	switch (Command.CommandType)
 	{
+	case EAOAIInventoryUseCommandType::QuickBarSearch:
 	case EAOAIInventoryUseCommandType::QuickBarSlot:
 	{
 		UAOQuickBarComponent* QuickBarComponent = UserPawn->FindComponentByClass<UAOQuickBarComponent>();
@@ -120,7 +142,22 @@ void UAOAIInventoryRuntimeUseLibrary::GatherMatchingInventoryTargets(
 		}
 
 		TArray<int32> CandidateSlotIndices;
-		GatherQuickBarCandidateSlotIndices(Command, CandidateSlotIndices);
+		const bool bSearch = Command.CommandType == EAOAIInventoryUseCommandType::QuickBarSearch;
+		if (bSearch)
+		{
+			const int32 SlotCount = QuickBarComponent->GetInventorySlotCount();
+			for (int32 Slot = 0; Slot < SlotCount; ++Slot)
+			{
+				if (DoesInventoryEntryMatchQuery(*QuickBarComponent, Slot, UserPawn, Command.ItemQuery))
+				{
+					CandidateSlotIndices.Add(Slot);
+				}
+			}
+		}
+		else
+		{
+			GatherQuickBarCandidateSlotIndices(Command, CandidateSlotIndices);
+		}
 		OutResolvedTargets.Reserve(CandidateSlotIndices.Num());
 
 		for (int32 CandidateSlotIndex : CandidateSlotIndices)
@@ -318,26 +355,6 @@ bool UAOAIInventoryRuntimeUseLibrary::TryResolveQuickBarCommand(APawn* UserPawn,
 	}
 
 	return true;
-}
-
-bool UAOAIInventoryRuntimeUseLibrary::DoesResolvedTargetMatchCommand(const FAOAIResolvedInventoryUseTarget& ResolvedTarget, const FAOAIInventoryUseCommand& Command)
-{
-	if (ResolvedTarget.bUsedQuickBarSlot)
-	{
-		if (Command.CommandType != EAOAIInventoryUseCommandType::QuickBarSlot)
-		{
-			return false;
-		}
-
-		if (!Command.QuickBarSlotIndices.IsEmpty())
-		{
-			return Command.QuickBarSlotIndices.Contains(ResolvedTarget.QuickBarSlotIndex);
-		}
-
-		return ResolvedTarget.QuickBarSlotIndex == Command.QuickBarSlotIndex;
-	}
-
-	return Command.CommandType == EAOAIInventoryUseCommandType::InventorySearch;
 }
 
 bool UAOAIInventoryRuntimeUseLibrary::DoesInventoryEntryMatchQuery(UAOInventoryComponent& InventoryComponent, int32 SlotIndex, APawn* UserPawn, const FAOAIInventoryItemQuery& Query)

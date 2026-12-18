@@ -1,0 +1,29 @@
+#pragma once
+
+// 计算背包预览叠加到底图上的线性颜色，稳定衣物细节和斜边，运动时优先保留本帧。
+float3 AOInventoryPortrait(Texture2D Frame, SamplerState FrameSampler,
+	Texture2D Previous, SamplerState PreviousSampler, float2 UV)
+{
+	// 在取景尺寸未触及上下限时，每个屏幕像素约覆盖 4×4 个取景像素。四个象限分别读取半像素宽的缩图，
+	// 中心略向外移，让相邻像素只在边缘少量重叠，避免整幅锐化产生白边。
+	float2 dx = ddx(UV) * 0.5;
+	float2 dy = ddy(UV) * 0.5;
+	float2 a = (dx + dy) * 0.58;
+	float2 b = (dx - dy) * 0.58;
+	float4 now = 0.25 * (
+		Texture2DSampleGrad(Frame, FrameSampler, UV + a, dx, dy) +
+		Texture2DSampleGrad(Frame, FrameSampler, UV - a, dx, dy) +
+		Texture2DSampleGrad(Frame, FrameSampler, UV + b, dx, dy) +
+		Texture2DSampleGrad(Frame, FrameSampler, UV - b, dx, dy));
+
+	// 只保留上帧原始缩图，不递归混合。任一通道差值超过 0.06 就降低历史权重，
+	// 达到 0.24 时只用本帧，减少武器和关节移动时的残影。无历史时两路都读取本帧。
+	float4 old = Texture2DSample(Previous, PreviousSampler, UV);
+	float4 delta = abs(now - old);
+	float change = max(max(delta.r, delta.g), max(delta.b, delta.a));
+	float4 scene = lerp(now, old, 0.5 * (1.0 - smoothstep(0.06, 0.24, change)));
+
+	// A 是透过率，线性颜色已乘一次覆盖率。补足到 2.2 次方，使 UI 伽马校正后仍按覆盖率叠加。
+	float coverage = saturate(1.0 - scene.a);
+	return scene.rgb * pow(coverage, 1.2);
+}

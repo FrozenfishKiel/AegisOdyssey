@@ -4,6 +4,9 @@
 
 namespace AOGameplayTags
 {
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Ability_Behavior_InterruptibleByCombat, "Ability.Behavior.InterruptibleByCombat", "An active character action that a confirmed combat reaction may cancel.");
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Ability_Behavior_InterruptibleByCombat_Reaction, "Ability.Behavior.InterruptibleByCombat.Reaction", "A control reaction that can replace an earlier reaction after its priority check.");
+
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(InitState_Spawned, "InitState.Spawned", "Actor/component has initially spawned");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(InitState_DataAvailable, "InitState.DataAvailable", "Required data is available");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(InitState_DataInitialized, "InitState.DataInitialized", "Available data has been initialized");
@@ -32,6 +35,8 @@ namespace AOGameplayTags
 
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(UI_ACTION_ESCAPE, "UI.Action.Escape", "Escape action");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(UI_ACTION_INVENTORY, "UI.Action.Inventory", "Inventory action");
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(UI_ACTION_MAP, "UI.Action.Map", "从 HUD 打开地图");
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(UI_ACTION_MARK_POSITION, "UI.Action.MarkPosition", "标记准星指向的地点");
 
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(HUD_Slot_QuickBar, "HUD.Slot.QuickBar", "Quick bar slot");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Item_Semantic_Weapon_Sword, "Item.Semantic.Weapon.Sword", "Item semantic tag: sword weapon");
@@ -42,6 +47,9 @@ namespace AOGameplayTags
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Intent_Attack, "AI.Intent.Attack", "AI attack intent");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Intent_Strafe, "AI.Intent.Strafe", "AI strafe intent");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Intent_Roll, "AI.Intent.Roll", "AI roll intent");
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Intent_Block, "AI.Intent.Block", "AI block intent");
+	// 对目测将近身的挥击主动出手弹反，独立于持续格挡。
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Intent_Parry, "AI.Intent.Parry", "Deliberate timed parry");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Tactical_HasTarget, "AI.Tactical.HasTarget", "AI tactical state: current target exists");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Tactical_NoTarget, "AI.Tactical.NoTarget", "AI tactical state: current target is missing");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(AI_Tactical_Target_InRange, "AI.Tactical.Target.InRange", "AI tactical state: target is in current attack range");

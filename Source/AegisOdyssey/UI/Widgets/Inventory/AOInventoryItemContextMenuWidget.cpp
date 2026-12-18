@@ -1,9 +1,11 @@
 #include "AOInventoryItemContextMenuWidget.h"
 
+#include "AegisOdyssey/UI/ViewModel/AOCombatFeedbackBlueprintLibrary.h"
+#include "AegisOdyssey/UI/ViewModel/MVVM_ItemHoverTooltip.h"
 #include "AegisOdyssey/UI/ViewModel/Inventory/MVVM_InventoryItemContextAction.h"
 #include "AegisOdyssey/UI/ViewModel/Inventory/MVVM_InventoryItemContextMenu.h"
 #include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryItemContextActionWidget.h"
-#include "Blueprint/WidgetLayoutLibrary.h"
+#include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryUI.h"
 #include "Components/Border.h"
 #include "Components/Button.h"
 #include "Components/Image.h"
@@ -24,9 +26,26 @@ UAOInventoryItemContextMenuWidget::UAOInventoryItemContextMenuWidget(const FObje
 	SetIsFocusable(true);
 }
 
-void UAOInventoryItemContextMenuWidget::InitializeForInventorySlot()
+void UAOInventoryItemContextMenuWidget::OpenMenu(UMVVM_InventoryItemContextMenu* InViewModel)
 {
+	// 只有成功生成动作的请求才接管界面。点击后鼠标可能停在原格，不能依赖离开事件收起提示。
+	if (!InViewModel || !InViewModel->IsMenuVisible())
+	{
+		return;
+	}
+	if (UMVVM_ItemHoverTooltip* Tooltip = UAOCombatFeedbackBlueprintLibrary::GetItemHoverTooltipViewModel(this))
+	{
+		Tooltip->ForceHideTooltip();
+	}
+
+	// 首次显示和移除后再打开都要先创建 Slate 控件，才能测量菜单。菜单盖住尚在淡出的悬停卡。
+	SetContextMenuViewModel(InViewModel);
+	if (!IsInViewport())
+	{
+		AddToViewport(1200);
+	}
 	RefreshDisplay();
+	SetKeyboardFocus();
 }
 
 void UAOInventoryItemContextMenuWidget::SetContextMenuViewModel(UMVVM_InventoryItemContextMenu* InViewModel)
@@ -103,6 +122,7 @@ void UAOInventoryItemContextMenuWidget::HandleCloseButtonClicked()
 
 void UAOInventoryItemContextMenuWidget::RefreshDisplay()
 {
+	// 未收到快照时不显示。先更新卡头和所有动作行，再按本次菜单尺寸避开视口边缘。
 	if (ContextMenuViewModel == nullptr)
 	{
 		SetVisibility(ESlateVisibility::Collapsed);
@@ -113,18 +133,7 @@ void UAOInventoryItemContextMenuWidget::RefreshDisplay()
 	RefreshHeaderFromViewModel();
 	RefreshActionEntries();
 
-	// 先把头部和动作区都刷新到当前快照，再做一次预排版，
-	// 这样定位时拿到的 DesiredSize 才是本次菜单真正的尺寸。
-	ForceLayoutPrepass();
-
-	if (RootBorder)
-	{
-		RootBorder->SetRenderTranslation(ResolveMenuCanvasPosition());
-	}
-	else
-	{
-		SetPositionInViewport(ResolveMenuCanvasPosition(), false);
-	}
+	UAOInventoryUI::PositionItemPopup(*this, RootBorder, ContextMenuViewModel->GetScreenSpacePosition(), 10.f);
 }
 
 void UAOInventoryItemContextMenuWidget::RefreshActionEntries()
@@ -237,16 +246,4 @@ void UAOInventoryItemContextMenuWidget::EnsureActionEntryPoolSize(int32 Required
 		ActionListContainer->AddChild(ActionEntryWidget);
 		ActionEntryWidgets.Add(ActionEntryWidget);
 	}
-}
-
-FVector2D UAOInventoryItemContextMenuWidget::ResolveMenuCanvasPosition() const
-{
-	if (ContextMenuViewModel == nullptr || GetOwningPlayer() == nullptr)
-	{
-		return FVector2D::ZeroVector;
-	}
-
-	const FGeometry PlayerScreenGeometry = UWidgetLayoutLibrary::GetPlayerScreenWidgetGeometry(GetOwningPlayer());
-	const FVector2D ScreenPosition = ContextMenuViewModel->GetScreenSpacePosition();
-	return PlayerScreenGeometry.AbsoluteToLocal(ScreenPosition);
 }

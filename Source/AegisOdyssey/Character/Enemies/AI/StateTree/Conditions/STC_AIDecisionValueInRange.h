@@ -29,13 +29,13 @@ struct FAIDecisionValueInRangeInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config")
 	FGameplayTag IntentTag;
 
-	// 允许区间下限，内部会自动与 MaxValue 做一次有序化。
+	// 整数区间的一端，条件比较时自动按大小排序。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float MinValue = 0.0f;
+	int32 MinValue = 0;
 
-	// 允许区间上限。
+	// 整数区间的另一端，比较包含两侧边界。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float MaxValue = 1.0f;
+	int32 MaxValue = 1;
 };
 
 USTRUCT(DisplayName = "AI Decision Value In Range", Category = "AegisOdyssey|AI")
@@ -50,7 +50,7 @@ struct AEGISODYSSEY_API FSTC_AIDecisionValueInRange : public FStateTreeCondition
 		return FInstanceDataType::StaticStruct();
 	}
 
-	// 检查指定决策数值是否落在给定区间内。
+	// 为行为树提供整数区间门槛，缺少意图指标时按条件失败处理。
 	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
 
 	// 为 true 时对条件结果取反。

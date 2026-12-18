@@ -13,8 +13,13 @@
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "AegisOdyssey/Character/AOExtPawnComponent.h"
 #include "AegisOdyssey/Equipment/Features/AOEquipmentFeatureAction.h"
+#include "AegisOdyssey/Inventory/AOInventoryComponent.h"
 #include "AegisOdyssey/Inventory/Fragments/AOFragment_EquipAnimation.h"
 #include "AegisOdyssey/Items/AOItem.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Kismet/GameplayStatics.h"
 #include "Net/UnrealNetwork.h"
 
@@ -25,6 +30,7 @@ UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_Ability_Input_PlayUnEquipMontage, "Ability.Inp
 
 UAOEquipmentInstance::UAOEquipmentInstance(const FObjectInitializer& ObjectInitializer)
 {
+	QuickBarUse = EAOQuickBarUse::Held;
 }
 
 void UAOEquipmentInstance::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
@@ -67,6 +73,7 @@ APawn* UAOEquipmentInstance::GetTypedPawn(TSubclassOf<APawn> PawnType) const
 
 void UAOEquipmentInstance::SpawnEquipmentActors(const TArray<FAOEquipmentSpawnedConfig> SpawnConfigList)
 {
+	// 由权威角色逐件生成装备并关闭拾取碰撞；找到实际显示网格后换算握点和腕位。挂点无效则清理该实体，成功的实体加入复制列表。
 	if (APawn* OwningPawn = GetPawn())
 	{
 		if (!OwningPawn->HasAuthority())
@@ -89,7 +96,6 @@ void UAOEquipmentInstance::SpawnEquipmentActors(const TArray<FAOEquipmentSpawned
 			}
 
 			UGameplayStatics::FinishSpawningActor(NewActor, FTransform::Identity);
-			NewActor->InitializeActorSpawnConfig();
 			NewActor->SetActorEnableCollision(false);
 
 			USceneComponent* AttachTarget = AOCharacter->GetEquipmentAttachTargetByTag(SpawnConfig.SpawnedMeshTag);
@@ -99,8 +105,62 @@ void UAOEquipmentInstance::SpawnEquipmentActors(const TArray<FAOEquipmentSpawned
 				continue;
 			}
 
-			NewActor->SetActorRelativeTransform(SpawnConfig.SpawnedTransform);
-			NewActor->AttachToComponent(AttachTarget, FAttachmentTransformRules::KeepRelativeTransform, SpawnConfig.AttachSocketName);
+			FTransform Attachment = SpawnConfig.SpawnedTransform;
+			const UAOEquipmentDefinition* Definition = Cast<UAOEquipmentDefinition>(GetItemCDO());
+			if (Definition && !Definition->RightGripWristOffset.IsNearlyZero())
+			{
+				// 装备偏移按静止握位标定。将腕部位移反算到挂点，随后动画仍可独立转动或纵向滑动道具骨。
+				const USkeletalMeshComponent* CharacterMesh = Cast<USkeletalMeshComponent>(AttachTarget);
+				if (const USkeletalMesh* Mesh = CharacterMesh ? CharacterMesh->GetSkeletalMeshAsset() : nullptr)
+				{
+					const USkeletalMeshSocket* Socket = CharacterMesh->GetSocketByName(SpawnConfig.AttachSocketName);
+					const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+					const int32 Wrist = Ref.FindBoneIndex(TEXT("hand_r"));
+					const int32 Bone = Ref.FindBoneIndex(Socket ? Socket->BoneName : SpawnConfig.AttachSocketName);
+					if (Wrist != INDEX_NONE && Bone != INDEX_NONE && (Bone == Wrist || Ref.GetParentIndex(Bone) == Wrist))
+					{
+						FTransform MountInWrist = Socket ? Socket->GetSocketLocalTransform() : FTransform::Identity;
+						if (Bone != Wrist)
+						{
+							MountInWrist *= Ref.GetRefBonePose()[Bone];
+						}
+						Attachment.AddToTranslation(MountInWrist.InverseTransformVector(-Definition->RightGripWristOffset));
+					}
+				}
+			}
+			const FName GripName = SpawnConfig.ItemGripSocketName;
+			if (!GripName.IsNone())
+			{
+				UMeshComponent* GripMesh = NewActor->DefaultStaticMesh;
+				if (!GripMesh || !GripMesh->DoesSocketExist(GripName))
+				{
+					GripMesh = NewActor->DefaultSkeletalMesh;
+				}
+				if (!GripMesh || !GripMesh->DoesSocketExist(GripName) ||
+					!AttachTarget->DoesSocketExist(SpawnConfig.AttachSocketName))
+				{
+					UE_LOG(LogTemp, Warning, TEXT("Cannot align %s grip '%s' to %s socket '%s'. Check the equipment definition and mesh sockets."),
+						*GetNameSafe(NewActor), *GripName.ToString(), *GetNameSafe(AttachTarget), *SpawnConfig.AttachSocketName.ToString());
+					NewActor->Destroy();
+					continue;
+				}
+
+				// Include the mesh component's placement inside the pickup actor. The authored
+				// offset places the grip, while its scale still controls the whole equipped item.
+				const FTransform GripInActor = GripMesh->GetSocketTransform(GripName).GetRelativeTransform(NewActor->GetActorTransform());
+				const FQuat RootRotation = Attachment.GetRotation() * GripInActor.GetRotation().Inverse();
+				Attachment.AddToTranslation(-RootRotation.RotateVector(Attachment.GetScale3D() * GripInActor.GetLocation()));
+				Attachment.SetRotation(RootRotation);
+			}
+
+			NewActor->SetActorRelativeTransform(Attachment);
+			// 穿戴物从实际挂接点取得姿势来源。挂接失败时回收实体，避免留下脱离角色的模型。
+			if (!NewActor->AttachToComponent(AttachTarget, FAttachmentTransformRules::KeepRelativeTransform, SpawnConfig.AttachSocketName))
+			{
+				NewActor->Destroy();
+				continue;
+			}
+			NewActor->InitializeActorSpawnConfig();
 			SpawnedActors.AddUnique(NewActor);
 		}
 	}
@@ -119,49 +179,51 @@ void UAOEquipmentInstance::DestoryEquipmentActors()
 	SpawnedActors.Reset();
 }
 
-void UAOEquipmentInstance::OnEquiped()
+void UAOEquipmentInstance::OnEquiped(APawn* OwnerPawn)
 {
-	ApplyEquipmentFeatureActions();
-	PlayEquipAnimation();
+	ApplyEquipmentFeatureActions(OwnerPawn);
+	PlayEquipAnimation(OwnerPawn);
 }
 
-void UAOEquipmentInstance::OnUnEquiped()
+void UAOEquipmentInstance::OnUnEquiped(APawn* OwnerPawn)
 {
-	PlayUnEquipAnimation();
-	RemoveEquipmentFeatureActions();
-}
-
-UAOInventoryManagerComponent* UAOEquipmentInstance::FindTargetInventoryManager() const
-{
-	if (APawn* OwnerPawn = GetPawn())
-	{
-		return OwnerPawn->FindComponentByClass<UAOWeaponManagerComponent>();
-	}
-
-	return nullptr;
+	PlayUnEquipAnimation(OwnerPawn);
+	RemoveEquipmentFeatureActions(OwnerPawn);
 }
 
 bool UAOEquipmentInstance::CanUseFromInventory(const FAOInventoryEntry& InventoryEntry, APawn* UserPawn) const
 {
-	return InventoryEntry.Instance == this && UserPawn != nullptr && FindTargetInventoryManager() != nullptr;
+	return Super::CanUseFromInventory(InventoryEntry, UserPawn) && GetPawn() == UserPawn &&
+		Cast<UAOEquipmentDefinition>(GetItemCDO()) && UserPawn->FindComponentByClass<UAOWeaponManagerComponent>();
 }
 
-bool UAOEquipmentInstance::TryUseFromInventory(FAOInventoryEntry& InventoryEntry, APawn* UserPawn, int32& OutConsumeCount)
+void UAOEquipmentInstance::BeginHeldUse(APawn* UserPawn)
 {
-	OutConsumeCount = 0;
-
-	if (!CanUseFromInventory(InventoryEntry, UserPawn))
+	if (UserPawn->HasAuthority())
 	{
-		return false;
+		UserPawn->FindComponentByClass<UAOWeaponManagerComponent>()->Equip(*this);
 	}
-
-	if (UAOInventoryManagerComponent* TargetInventoryManager = FindTargetInventoryManager())
+	else
 	{
-		TargetInventoryManager->OnItemUse(InventoryEntry);
-		return true;
+		OnEquiped(UserPawn);
 	}
+	Super::BeginHeldUse(UserPawn);
+}
 
-	return false;
+void UAOEquipmentInstance::EndHeldUse(APawn* UserPawn)
+{
+	if (UserPawn->HasAuthority())
+	{
+		if (UAOWeaponManagerComponent* Weapons = UserPawn->FindComponentByClass<UAOWeaponManagerComponent>())
+		{
+			Weapons->Unequip(*this);
+		}
+	}
+	else
+	{
+		OnUnEquiped(UserPawn);
+	}
+	Super::EndHeldUse(UserPawn);
 }
 
 void UAOEquipmentInstance::OnRep_Instigator()
@@ -183,27 +245,13 @@ void UAOEquipmentInstance::OnRep_SpawnedActors()
 	}
 }
 
-void UAOEquipmentInstance::SetItemDef(TSubclassOf<UAOInventoryItemDefinition> InDef)
-{
-	ItemDef = InDef;
-	if (ItemDef)
-	{
-		if (APawn* OwnerPawn = GetPawn())
-		{
-			ItemCDO = NewObject<UAOEquipmentDefinition>(OwnerPawn, InDef);
-			OwnerPawn->AddReplicatedSubObject(ItemCDO);
-		}
-	}
-}
-
-void UAOEquipmentInstance::ApplyEquipmentFeatureActions()
+void UAOEquipmentInstance::ApplyEquipmentFeatureActions(APawn* OwnerPawn)
 {
 	if (!ActiveFeatureActionRuntimeData.IsEmpty())
 	{
 		return;
 	}
 
-	APawn* OwnerPawn = GetPawn();
 	UAOEquipmentDefinition* EquipmentDefinition = Cast<UAOEquipmentDefinition>(GetItemCDO());
 	if (OwnerPawn == nullptr || EquipmentDefinition == nullptr)
 	{
@@ -222,9 +270,8 @@ void UAOEquipmentInstance::ApplyEquipmentFeatureActions()
 	}
 }
 
-void UAOEquipmentInstance::RemoveEquipmentFeatureActions()
+void UAOEquipmentInstance::RemoveEquipmentFeatureActions(APawn* OwnerPawn)
 {
-	APawn* OwnerPawn = GetPawn();
 	UAOEquipmentDefinition* EquipmentDefinition = Cast<UAOEquipmentDefinition>(GetItemCDO());
 	if (OwnerPawn == nullptr || EquipmentDefinition == nullptr || ActiveFeatureActionRuntimeData.IsEmpty())
 	{
@@ -246,7 +293,7 @@ void UAOEquipmentInstance::RemoveEquipmentFeatureActions()
 	ActiveFeatureActionRuntimeData.Reset();
 }
 
-void UAOEquipmentInstance::PlayEquipAnimation()
+void UAOEquipmentInstance::PlayEquipAnimation(APawn* OwnerPawn)
 {
 	const UAOEquipmentDefinition* EquipmentDefinition = Cast<UAOEquipmentDefinition>(GetItemCDO());
 	if (EquipmentDefinition == nullptr)
@@ -260,10 +307,10 @@ void UAOEquipmentInstance::PlayEquipAnimation()
 		return;
 	}
 
-	TryPlayEquipmentAnimation(EquipAnimation->EquipMontage, TAG_Ability_Input_PlayEquipMontage);
+	TryPlayEquipmentAnimation(OwnerPawn, EquipAnimation->EquipMontage, TAG_Ability_Input_PlayEquipMontage);
 }
 
-void UAOEquipmentInstance::PlayUnEquipAnimation()
+void UAOEquipmentInstance::PlayUnEquipAnimation(APawn* OwnerPawn)
 {
 	const UAOEquipmentDefinition* EquipmentDefinition = Cast<UAOEquipmentDefinition>(GetItemCDO());
 	if (EquipmentDefinition == nullptr)
@@ -277,17 +324,17 @@ void UAOEquipmentInstance::PlayUnEquipAnimation()
 		return;
 	}
 
-	TryPlayEquipmentAnimation(EquipAnimation->UnEquipMontage, TAG_Ability_Input_PlayUnEquipMontage);
+	TryPlayEquipmentAnimation(OwnerPawn, EquipAnimation->UnEquipMontage, TAG_Ability_Input_PlayUnEquipMontage);
 }
 
-void UAOEquipmentInstance::TryPlayEquipmentAnimation(UAnimMontage* MontageToPlay, const FGameplayTag& AbilityInputTag) const
+void UAOEquipmentInstance::TryPlayEquipmentAnimation(APawn* OwnerPawn, UAnimMontage* MontageToPlay, const FGameplayTag& AbilityInputTag) const
 {
 	if (MontageToPlay == nullptr || !AbilityInputTag.IsValid())
 	{
 		return;
 	}
 
-	AAOCharacter* AOCharacter = Cast<AAOCharacter>(GetPawn());
+	AAOCharacter* AOCharacter = Cast<AAOCharacter>(OwnerPawn);
 	if (AOCharacter == nullptr)
 	{
 		return;

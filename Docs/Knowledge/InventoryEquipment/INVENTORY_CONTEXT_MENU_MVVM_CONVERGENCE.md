@@ -12,7 +12,7 @@ aliases:
 ---
 
 # 库存右键菜单 MVVM 收束说明
-更新时间：2026-05-25
+**状态**　2026-12-18 更新物品格动作来源。2026-12-14 复核了库存右键入口和制作菜单共用的动作按钮。各节列出对应源码，按钮以第 9 节的蓝图设置和实测为准。
 
 适用范围：库存右键菜单当前正式主链、唯一 ViewModel 来源、菜单层级与蓝图接线风险。  
 不适用范围：具体按钮皮肤、右键菜单美术样式、一次性调试日志。
@@ -36,7 +36,7 @@ aliases:
 当前右键菜单主链应理解成：
 
 1. `AOInventoryUI` 恢复这次右键请求命中的物品格子上下文。
-2. `AOInventoryUI` 生成这次菜单需要的动作决策。
+2. `UAOInventoryUI` 提供单件使用动作，[物品格父类](../../../Source/AegisOdyssey/UI/Common/Inventory/AOInventorySlotBase.cpp)根据同一库存的选择加入丢弃。多选时只保留适用于整批的操作。
 3. `AOInventoryUI` 通过 `SourceInventory->GetOrCreateContextMenuViewModel()` 拿到菜单主 ViewModel。
 4. `AOInventoryUI` 把这次完整菜单快照灌入 `UMVVM_InventoryItemContextMenu`。
 5. 菜单 Widget 只消费这份 ViewModel。
@@ -131,17 +131,11 @@ aliases:
 
 当前已经暴露出两个正式风险：
 
-### 9.1 不要在动作项蓝图里重复创建 `MVVM_InventoryItemContextAction`
+### 9.1 复用按钮时同步切换动作和文案
 
-当前 C++ 侧已经有：
+菜单宿主是 `WBP_InventoryContext_Action`。每一行使用 [WBP_InventoryContext_Button](../../../Content/Games/UI/InventoryMenu/Information/WBP_InventoryContext_Button.uasset)，保留一个名为 `InventoryItemContextAction` 的手动可空源。[SetActionViewModel](../../../Source/AegisOdyssey/UI/Widgets/Inventory/AOInventoryItemContextActionWidget.cpp) 把同一个动作交给蓝图绑定和点击处理。多余的行清空数据源并隐藏。只在构造时通过属性路径取值，会在菜单保持打开并换目标时留下旧文案。
 
-- `MVVM_InventoryItemContextAction`
-
-所以蓝图 `WBP_InventoryContext_Action` 里不要再手动创建同名变量或同名 MVVM Source。否则会直接出现：
-
-1. `There is already a property named 'MVVM_InventoryItemContextAction' ...`
-2. `The source 'MVVM_InventoryItemContextAction' was evaluated to be invalid ...`
-3. `The viewmodel name could not be found ...`
+物品格按[库存接入约定](PROJECT_MAP.md)提供动作。制作列表右键从 [HandleRecipeEntryContextRequested](../../../Source/AegisOdyssey/UI/Widgets/Crafting/AOCraftingRecipeListWidget.cpp) 进入，使用制造组件提供的菜单。两者复用同一个动作行类。[数据源设置](D:/workspace/AO-AllItems-20261214/menu_binding.json) · [菜单保持打开和关闭重开时的对照](D:/workspace/AO-AllItems-20261214/reuse_03.json)
 
 ### 9.2 当前代码里仍存在一条临时兜底路径
 
@@ -164,4 +158,15 @@ aliases:
 7. [[制造系统项目地图]]
 
 最后一条不是多余的。因为制造完成后的统一入库存和后续扩展动作项，会直接跨到库存和制造两个知识包。
+
+## 11. 右键菜单按钮复用回归
+
+**覆盖范围**　单机用苹果和水井交替打开菜单，检查了六次切换中全部 15 个动作的绑定对象，以及关闭、使用、制作一个和制作全部的结果。[背包画面](D:/workspace/AO-AllItems-20261214/reuse_03-2food.png) · [制作画面](D:/workspace/AO-AllItems-20261214/reuse_03-3well.png)。下面的饮用返杯另有单机测试，未按下述顺序逐步手动点击。
+
+在 `TestMap` 清空制造队列，确保水分未满、背包有 1 杯饮用水。右键饮用水，核对“使用”“丢弃”“关闭”，点“关闭”后数量不变。靠近水井按 E，右键打水配方，核对“制作一个”“制作十个”“制作全部”。点一次“制作一个”，应关闭菜单且仅新增一笔打水订单。等交付后重新右键背包中的饮用水，确认多余制作按钮已隐藏，点一次“使用”应只喝掉 1 杯并返还 1 个空杯。再次关闭、重开两个菜单，确认文案与可点击状态随当前目标更新。检查本轮日志，`WBP_InventoryContext_Button` 不应再出现 `The new viewmodel MVVM_InventoryItemContextAction… cannot be set` 或其他动作项绑定错误。
+
+## 12. 本次更新的事实来源
+
+- [物品格选择和动作](../../../Source/AegisOdyssey/UI/Common/Inventory/AOInventorySlotBase.cpp)与[装备格单件动作](../../../Source/AegisOdyssey/UI/Widgets/FormalEquipment/AOFormalEquipmentSlotUI.cpp)决定可用操作。
+- [菜单执行入口](../../../Source/AegisOdyssey/UI/Widgets/Inventory/AOInventoryUI.cpp)和[会话校验](../../../Source/AegisOdyssey/Interaction/AOInteractionSessionComponent.cpp)负责提交和检查来源。
 

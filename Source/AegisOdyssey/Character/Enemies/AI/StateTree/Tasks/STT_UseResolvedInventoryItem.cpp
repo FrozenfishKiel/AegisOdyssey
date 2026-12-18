@@ -10,6 +10,8 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STT_UseResolvedInventoryItem)
 
+// 进入状态后清空上次结果并解析角色与指令。优先读取正式提交时，若没有提交可消费，
+// 则保留未执行结果并正常完成，由所在状态决定后续转移。实际执行成功后回写决策组件。
 EStateTreeRunStatus FSTT_UseResolvedInventoryItem::EnterState(
 	FStateTreeExecutionContext& Context,
 	const FStateTreeTransitionResult& Transition) const
@@ -29,16 +31,8 @@ EStateTreeRunStatus FSTT_UseResolvedInventoryItem::EnterState(
 	FAOAIInventoryUseCommand ResolvedUseCommand;
 	if (!ResolveUseCommand(Context, UserPawn, InstanceData, ResolvedDecisionResult, ResolvedUseCommand))
 	{
-		UE_LOG(
-			LogStateTree,
-			Warning,
-			TEXT("FSTT_UseResolvedInventoryItem::EnterState: Failed to resolve use command. PreferPending=%s InputHasDecision=%s InputActionTag=%s ConfigCommandType=%d ConfigSemanticTag=%s"),
-			InstanceData.bPreferDecisionPendingCommand ? TEXT("true") : TEXT("false"),
-			InstanceData.CurrentSubmittedInventoryDecision.bHasAction ? TEXT("true") : TEXT("false"),
-			*InstanceData.CurrentSubmittedInventoryDecision.ActionTag.ToString(),
-			static_cast<int32>(InstanceData.UseCommand.CommandType),
-			*InstanceData.UseCommand.ItemQuery.SemanticTag.ToString());
-		return EStateTreeRunStatus::Failed;
+		// 保留未执行结果，允许所在状态按完成条件转移。
+		return EStateTreeRunStatus::Succeeded;
 	}
 
 	InstanceData.bUseSucceeded =

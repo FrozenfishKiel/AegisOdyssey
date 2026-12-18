@@ -16,7 +16,6 @@ class AEGISODYSSEY_API UAOWeaponInstance : public UAOEquipmentInstance
 
 public:
 	UAOWeaponInstance(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
-	virtual void SetItemDef(TSubclassOf<UAOInventoryItemDefinition> InDef) override;
 
 	// 当前有效的攻击表现 Profile 统一从这里取。
 	// 现阶段先回落到武器定义默认值，后续覆盖层也继续走这个入口。

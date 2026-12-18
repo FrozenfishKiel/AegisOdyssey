@@ -65,17 +65,20 @@ void UAOFormalEquipmentSlotUI::SetObservedSlotData(
 	EAOFormalEquipmentSlotType InFormalSlotType,
 	UAOInventoryComponent* InSourceContainer)
 {
-	Index = InObservedSlotIndex;
+	// 部位名属于装备界面，格号、来源和选择由所有物品格共用。
+	SetSlotContext(InObservedSlotIndex, InSourceContainer);
+	ObservedSlotEntry = {};
 	ObservedSlotIndex = InObservedSlotIndex;
 	FormalSlotType = InFormalSlotType;
 	FormalSlotDisplayName = BuildFormalSlotLabel();
-	SourceContainer = InSourceContainer;
 	RefreshFormalEquipmentSlotDisplay();
 }
 
 void UAOFormalEquipmentSlotUI::SetObservedSlotEntry(const FAOInventoryEntry& InObservedSlotEntry)
 {
+	// 收到新投影后同步交互目标，避免卸下后还选中原装备。
 	ObservedSlotEntry = InObservedSlotEntry;
+	SetSlotContext(ObservedSlotIndex, SourceContainer, InObservedSlotEntry.Instance);
 	RefreshFormalEquipmentSlotDisplay();
 }
 
@@ -214,40 +217,18 @@ bool UAOFormalEquipmentSlotUI::RequestEquipDraggedSourceSlotToThisFormalSlot(
 }
 
 TArray<FAOInventoryItemContextAction> UAOFormalEquipmentSlotUI::BuildInventoryItemContextActions(
-	UAOInventoryComponent* SourceInventory,
-	int32 SourceSlotIndex,
-	UAOInventoryItemInstance* ItemInstance) const
+	UAOInventoryComponent* SourceInventory, int32 SourceSlotIndex, UAOInventoryItemInstance* Item) const
 {
-	TArray<FAOInventoryItemContextAction> Actions;
+	// 先让父类冻结选中格。卸下只针对单件，多选时不能误卸右键命中的那一件。
+	auto Actions = Super::BuildInventoryItemContextActions(SourceInventory, SourceSlotIndex, Item);
+	if (!Item || Item != ItemInstance || SourceInventory != SourceContainer || SourceSlotIndex != Index ||
+		Actions.ContainsByPredicate([](const auto& Action) { return Action.DropSlots.Num() > 1; })) return Actions;
 
-	FAOInventoryEntry CurrentEntry;
-	if (!ResolveCurrentSlotEntry(CurrentEntry) || CurrentEntry.Instance == nullptr || ItemInstance == nullptr)
-	{
-		return Actions;
-	}
-
-	if (CurrentEntry.Instance == ItemInstance)
-	{
-		FAOInventoryItemContextAction& UnequipAction = Actions.AddDefaulted_GetRef();
-		UnequipAction.ActionType = EAOInventoryItemActionType::Unequip;
-		UnequipAction.Label = FText::FromString(TEXT("卸下"));
-		UnequipAction.bEnabled = true;
-		UnequipAction.bCloseMenuAfterExecute = true;
-		UnequipAction.SortOrder = 0;
-
-		FAOInventoryItemContextAction& CloseAction = Actions.AddDefaulted_GetRef();
-		CloseAction.ActionType = EAOInventoryItemActionType::Close;
-		CloseAction.Label = FText::FromString(TEXT("关闭"));
-		CloseAction.bEnabled = true;
-		CloseAction.bCloseMenuAfterExecute = true;
-		CloseAction.SortOrder = 1000;
-	}
-
-	Actions.Sort([](const FAOInventoryItemContextAction& Left, const FAOInventoryItemContextAction& Right)
-	{
-		return Left.SortOrder < Right.SortOrder;
-	});
-
+	Actions.RemoveAll([](const auto& Action) { return Action.ActionType == EAOInventoryItemActionType::Use; });
+	FAOInventoryItemContextAction Unequip;
+	Unequip.ActionType = EAOInventoryItemActionType::Unequip;
+	Unequip.Label = NSLOCTEXT("Inventory", "Unequip", "卸下");
+	Actions.Insert(MoveTemp(Unequip), 0);
 	return Actions;
 }
 
@@ -255,14 +236,10 @@ bool UAOFormalEquipmentSlotUI::ExecuteInventoryItemContextAction(
 	const FAOInventoryItemContextAction& Action,
 	UAOInventoryComponent* SourceInventory,
 	int32 SourceSlotIndex,
-	UAOInventoryItemInstance* ItemInstance,
+	UAOInventoryItemInstance* Item,
 	FName CraftingRecipeRowName)
 {
-	(void)SourceInventory;
-	(void)SourceSlotIndex;
-	(void)ItemInstance;
-	(void)CraftingRecipeRowName;
-
+	// 卸下时保留装备管理器的回包检查。丢弃与关闭都走父类，不另外改写穿戴槽。
 	switch (Action.ActionType)
 	{
 	case EAOInventoryItemActionType::Unequip:
@@ -271,37 +248,14 @@ bool UAOFormalEquipmentSlotUI::ExecuteInventoryItemContextAction(
 			return ResolvedFormalEquipmentManager->RequestUnequipFormalSlot(ObservedSlotIndex);
 		}
 		return false;
-	case EAOInventoryItemActionType::Close:
-		return true;
 	default:
-		return UAOInventoryUI::ExecuteInventoryItemContextAction(
+		return Super::ExecuteInventoryItemContextAction(
 			Action,
 			SourceInventory,
 			SourceSlotIndex,
-			ItemInstance,
+			Item,
 			CraftingRecipeRowName);
 	}
-}
-
-bool UAOFormalEquipmentSlotUI::ResolveInventoryItemContextMenuRequest(
-	UAOInventoryComponent*& OutSourceInventory,
-	int32& OutSourceSlotIndex,
-	UAOInventoryItemInstance*& OutItemInstance) const
-{
-	OutSourceInventory = nullptr;
-	OutSourceSlotIndex = INDEX_NONE;
-	OutItemInstance = nullptr;
-
-	FAOInventoryEntry CurrentEntry;
-	if (!ResolveCurrentSlotEntry(CurrentEntry) || CurrentEntry.Instance == nullptr || SourceContainer == nullptr)
-	{
-		return false;
-	}
-
-	OutSourceInventory = SourceContainer;
-	OutSourceSlotIndex = ObservedSlotIndex;
-	OutItemInstance = CurrentEntry.Instance;
-	return true;
 }
 
 const UAOInventoryItemDefinition* UAOFormalEquipmentSlotUI::ResolveHoverTooltipItemDefinition() const

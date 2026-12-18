@@ -12,14 +12,22 @@ enum class EAOCraftingRecipeBlockReason : uint8
 	InvalidRecipe,
 	Locked,
 	MissingMaterials,
-	QueueFull
+	QueueFull,
+	// 既有订单与本笔产物不能同时放进成品区。
+	OutputFull,
+	// 操作位忙碌或角色当前无法开始工作。
+	Unavailable
 };
 
 UENUM(BlueprintType)
 enum class EAOCraftingQueueEntryViewState : uint8
 {
 	Queued,
-	Active
+	Active,
+	// 已结算部分工作量，等有资格的角色继续。
+	Paused,
+	// 当前批次保留进度，腾出格子后再检查操作条件。
+	OutputFull
 };
 
 UENUM(BlueprintType)
@@ -180,4 +188,8 @@ struct FAOCraftingQueueEntryViewData
 
 	UPROPERTY(BlueprintReadOnly, Category = "Crafting")
 	int32 CompletedCraftCount = 0;
+
+	// 中断时的完成比例，由设施队列提供，让暂停期间的进度条保持在原处。
+	UPROPERTY(BlueprintReadOnly, Category="Crafting")
+	float SavedProgress = 0.f;
 };

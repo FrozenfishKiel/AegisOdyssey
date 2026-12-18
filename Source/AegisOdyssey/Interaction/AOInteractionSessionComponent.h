@@ -9,8 +9,10 @@
 #include "AOInteractionSessionComponent.generated.h"
 
 class UCommonActivatableWidget;
+class AAOWorkbench;
 class UAOInteractionSessionModel;
 class UAOInventoryComponent;
+struct FInteractionOption;
 
 USTRUCT()
 struct FAOReplicatedInteractionSessionState
@@ -90,6 +92,21 @@ public:
 
 	void StartSession(UAOInteractionSessionModel* NewSessionModel);
 	void CloseCurrentSession();
+	// 仅关闭仍在访问指定世界对象的玩家会话，供建筑移除和掉落袋取空共用。
+	static void CloseSessionsForActor(AActor* Target);
+
+	// 目标确认查看资格后，用它提供的库存和面板建立玩家会话。条件不全时保留原会话。
+	static bool OpenContainerFor(const APawn* Viewer, UAOInventoryComponent* Inventory, const FInteractionOption& Option);
+
+	// 服务器通过角色交互入口验证后，为玩家打开设施界面。浏览不占用生产位置。
+	void OpenWorkbench(AAOWorkbench* Workbench);
+
+	// 判断玩家当前会话是否开放了这个库存。容器以实际观察的组件为准，设施只开放正在访问的存货区。
+	bool CanAccessInventory(const UAOInventoryComponent* Inventory) const;
+
+	// 外部库存可能不归客户端所有。由玩家控制器接收丢弃请求，使用服务器当前控制的角色复核访问权限。
+	UFUNCTION(Server, Reliable)
+	void ServerDropInventoryItems(UAOInventoryComponent* Source, const TArray<FAOInventoryDropSlot>& Slots);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|Interaction")
 	void RequestCloseCurrentSession();

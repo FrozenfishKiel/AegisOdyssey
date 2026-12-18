@@ -1,4 +1,4 @@
-﻿#include "AOCharacterCombatManagerComponent.h"
+#include "AOCharacterCombatManagerComponent.h"
 #include "CoreMinimal.h"
 #include "AegisOdyssey/AOAbilityTypes.h"
 #include "AegisOdyssey/AOCombatEventTags.h"
@@ -6,17 +6,25 @@
 #include "AegisOdyssey/AOCombatMessageSubsystem.h"
 #include "AegisOdyssey/AOCombatResultMessage.h"
 #include "AegisOdyssey/AOStateTags.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/AbilitySystem/AOAbilitySystem.h"
+#include "AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/AOMeleeWeaponTrace.h"
 #include "AegisOdyssey/AbilitySystem/Abilities/Combat/GA_HitReact.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Combat/AOCombatAttributeSet.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Core/AOHealthAttributeSet.h"
 #include "CombatInterface.h"
+#include "Components/CapsuleComponent.h"
 #include "AbilitySystemComponent.h"
 #include "AOCharacter.h"
+#include "AOAllyWork.h"
+#include "AOInputBufferComponent.h"
 #include "AegisOdyssey/Character/Enemies/AOEnemy.h"
+#include "AegisOdyssey/Player/AAOAIPlayerBotController.h"
 #include "AOPersistentStateTagComponent.h"
 #include "GameplayEffect.h"
 #include "AegisOdyssey/Equipment/AOWeaponManagerComponent.h"
+#include "AegisOdyssey/Equipment/Weapons/AOWeaponInstance.h"
+#include "AegisOdyssey/Harvest/Items/AOHarvestToolInstance.h"
 #include "AegisOdyssey/AOLogChannels.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AegisOdyssey/Combat/Effects/AOAttackEffectProfile.h"
@@ -24,6 +32,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "MotionWarpingComponent.h"
+#include "Animation/AnimMontage.h"
 #include "TimerManager.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOCharacterCombatManagerComponent)
@@ -72,12 +81,63 @@ void UAOCharacterCombatManagerComponent::BeginPlay()
 	Super::BeginPlay();
 }
 
+// 先停止仍可能回调本组件的反应计时，再逐项释放来源；最后一次释放归还输入锁，随后交给父类销毁。
+void UAOCharacterCombatManagerComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(BrokenStateTimerHandle);
+	}
+	for (FName SourceId : ControlLockSources.Array())
+	{
+		SetOwnerControlLocked(SourceId, false);
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
+void UAOCharacterCombatManagerComponent::SetPerfectDodgeWindow(bool bOpen)
+{
+	ACharacter* Character = Cast<ACharacter>(GetOwner());
+	if (!Character || !Character->HasAuthority() || !GetWorld()->IsGameWorld())
+	{
+		return;
+	}
+	if (!bOpen)
+	{
+		if (PerfectDodgeOrigin)
+		{
+			PerfectDodgeOrigin->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		}
+		return;
+	}
+
+	// The regular melee sweep can still find the body position the roll just vacated.
+	// Only this query channel sees the stationary capsule. It never moves or blocks the character.
+	const UCapsuleComponent* Body = Character->GetCapsuleComponent();
+	if (!PerfectDodgeOrigin)
+	{
+		PerfectDodgeOrigin = NewObject<UCapsuleComponent>(Character);
+		PerfectDodgeOrigin->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		PerfectDodgeOrigin->SetCollisionObjectType(PerfectDodgeOriginChannel);
+		PerfectDodgeOrigin->SetCollisionResponseToAllChannels(ECR_Ignore);
+		PerfectDodgeOrigin->SetGenerateOverlapEvents(false);
+		PerfectDodgeOrigin->SetCanEverAffectNavigation(false);
+		PerfectDodgeOrigin->SetHiddenInGame(true);
+		PerfectDodgeOrigin->RegisterComponent();
+	}
+	PerfectDodgeOrigin->SetCapsuleSize(Body->GetScaledCapsuleRadius(), Body->GetScaledCapsuleHalfHeight());
+	PerfectDodgeOrigin->SetWorldLocationAndRotation(Body->GetComponentLocation(), Body->GetComponentQuat());
+	bReportedPerfectDodge = false;
+	PerfectDodgeOrigin->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+}
+
 void UAOCharacterCombatManagerComponent::TickComponent(float DeltaTime, ELevelTick TickType,
                                                       FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 }
 
+// 在服务器解析实际来袭与防御，格挡接触和普通命中各回报一次；只有这一击即时造成的生命损失计入受击强度。
 void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo& AttackedInfo)
 {
 	// 绗竴闃舵寮€濮嬶紝鎵€鏈夋敾鍑诲懡涓兘搴斿湪杩欓噷姝ｅ紡鏀跺彛杩涚粺涓€鎴樻枟鍏ュ彛銆?
@@ -132,6 +192,12 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 		return;
 	}
 
+	// 征召时双方的旧攻击都可能还在途中。只复核涉及队员的角色间命中，保留自伤和环境伤害的原有规则。
+	if (SourceAvatarActor != TargetAvatarActor && SourceAvatarActor->IsA<APawn>() && TargetAvatarActor->IsA<APawn>() &&
+		(SourceAvatarActor->FindComponentByClass<UAOAllyWork>() || TargetAvatarActor->FindComponentByClass<UAOAllyWork>()) &&
+		!IsCombatMagnetOpponent(SourceAvatarActor, TargetAvatarActor))
+		return;
+
 	UE_LOG(
 		LogAegisOdysseyCombatTrace,
 		Warning,
@@ -144,10 +210,6 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 
 	// 绗竴闃舵鍏堟妸鏁屾垜鍏崇郴鏀跺彛鐐圭珛鍦ㄧ粺涓€鎴樻枟鍏ュ彛銆?
 	// 褰撳墠鍗曚汉 PVE 榛樿鍙厑璁糕€滅帺瀹?<-> 鏁屼汉鈥濅簰鐩告垚绔嬶紝鍚庣画鍙嬩激/闃佃惀绯荤粺缁х画浠庤繖閲屾墿灞曘€?
-	//if (!CanResolveCombatBetweenActors(SourceAvatarActor, TargetAvatarActor))
-	//{
-		//return;
-	//}
 
 	// 鍏堢粺涓€璁＄畻鏉ヨ鏂瑰悜涓庨槻寰℃墖鍖哄叧绯汇€?
 	// 鍚庣画鏍兼尅鍜屽脊鍙嶉兘渚濊禆杩欓噷鐨勭粨鏋滐紝閬垮厤姣忕闃插尽璇箟鍚勮嚜鍗曠嫭绠椾竴閬嶈搴︺€?
@@ -169,19 +231,15 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 	const FGameplayTag ParryWindowTag = FGameplayTag::RequestGameplayTag(TEXT("Ability.Block.Parry"));
 
 	const bool bHitInvulnerability = TargetASC->HasMatchingGameplayTag(DamageImmunityTag);
-	const bool bHasParryWindow = TargetASC->HasMatchingGameplayTag(ParryWindowTag);
-	const bool bHasBlockWindow = TargetASC->HasMatchingGameplayTag(BlockingWindowTag);
-	const bool bHasBlockState = TargetASC->HasMatchingGameplayTag(AOStateTags::State_Combat_Block);
+	// 动画提供窗口，主动选择的防御方式限制窗口可结算的结果。默认玩家输入沿用原有动画规则。
+	const bool bParryAttempt = TargetASC->HasMatchingGameplayTag(AOStateTags::Defense_ParryAttempt);
+	const bool bHasParryWindow = !TargetASC->HasMatchingGameplayTag(AOStateTags::Defense_GuardOnly) && TargetASC->HasMatchingGameplayTag(ParryWindowTag);
+	const bool bHasBlockWindow = !bParryAttempt && TargetASC->HasMatchingGameplayTag(BlockingWindowTag);
+	const bool bHasBlockState = !bParryAttempt && TargetASC->HasMatchingGameplayTag(AOStateTags::State_Combat_Block);
 
-	// 鍏堢粰鏈鍛戒腑鍑嗗鈥滈粯璁ゆ寜姝ｅ父鍙楀嚮瑙ｉ噴鈥濈殑鍩虹缁撴灉锛?
-	// 鐒跺悗鍐嶅湪鏃犳晫 / 寮瑰弽 / 鏍兼尅鍒嗘敮閲岄€愭鏀瑰啓銆?
-	bool bWasBlocked = false;
-	bool bWasParried = false;
+	const bool bWasBlocked = bWithinBlockAngle && (bHasBlockWindow || bHasBlockState);
 	const UObject* SourceObject = AttackedInfo.SourceObject.IsValid() ? AttackedInfo.SourceObject.Get() : static_cast<UObject*>(SourceASC);
 	AActor* EffectCauserActor = AttackedInfo.EffectCauser.IsValid() ? AttackedInfo.EffectCauser.Get() : SourceAvatarActor;
-	const bool bIsFullBlock = bWithinBlockAngle && bHasBlockWindow;
-	const bool bIsPartialBlock = bWithinBlockAngle && bHasBlockState && !bHasBlockWindow;
-
 	const auto SendCombatEvent = [SourceObject](
 		AActor* Receiver,
 		const FGameplayTag& EventTag,
@@ -210,6 +268,41 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 		UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(Receiver, EventTag, Payload);
 	};
 
+	const bool bRollOriginOnly = AttackedInfo.HitResult.GetComponent() && AttackedInfo.HitResult.GetComponent() == PerfectDodgeOrigin;
+	// 手持装备发起的近战共用翻滚判定，采集工具与常规武器都以实际装备实例作为伤害来源。
+	if (AttackedInfo.SourceObject.IsValid() &&
+		(AttackedInfo.SourceObject->IsA<UAOWeaponInstance>() || AttackedInfo.SourceObject->IsA<UAOHarvestToolInstance>()) &&
+		TargetASC->HasMatchingGameplayTag(AOStateTags::Ability_Roll_PerfectDodge) &&
+		IsCombatMagnetOpponent(SourceAvatarActor, TargetAvatarActor))
+	{
+		if (!bReportedPerfectDodge)
+		{
+			bReportedPerfectDodge = true;
+			SendCombatEvent(TargetAvatarActor, AOCombatEventTags::GameplayEvent_Combat_Roll_PerfectDodgeSuccess,
+				TargetAvatarActor, SourceAvatarActor, EffectCauserActor, 0.f);
+			FAOCombatResultMessage Result;
+			Result.ResultType = EAOCombatResultType::PerfectDodge;
+			Result.bHitInvulnerability = true;
+			Result.Instigator = SourceAvatarActor;
+			Result.Target = TargetAvatarActor;
+			Result.EffectCauser = EffectCauserActor;
+			Result.AttackTag = AttackedInfo.AttackTag;
+			Result.WeaponTag = AttackedInfo.WeaponTag;
+			Result.SkillTag = AttackedInfo.SkillTag;
+			Result.DamageTypeTags = AttackedInfo.DamageTypeTags;
+			Result.HitResult = AttackedInfo.HitResult;
+			UE_LOG(LogAegisOdysseyCombatTrace, Log, TEXT("[CombatTrace][Manager] Result=PerfectDodge Source=%s Target=%s"),
+				*GetNameSafe(SourceAvatarActor), *GetNameSafe(TargetAvatarActor));
+			BroadcastCombatResult(Result);
+		}
+		return;
+	}
+
+	// A query against the vacated position alone must never turn into damage.
+	if (bRollOriginOnly)
+	{
+		return;
+	}
 	if (bHitInvulnerability)
 	{
 		UE_LOG(LogAegisOdysseyCombatTrace, Warning, TEXT("[CombatTrace][Manager] Result=Invulnerable Target=%s"), *GetNameSafe(TargetAvatarActor));
@@ -234,29 +327,41 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 
 	if (bHasParryWindow && bWithinParryAngle)
 	{
-		UE_LOG(LogAegisOdysseyCombatTrace, Warning, TEXT("[CombatTrace][Manager] Result=Parry Target=%s"), *GetNameSafe(TargetAvatarActor));
-		// 寮瑰弽浼樺厛绾ч珮浜庢櫘閫氭牸鎸″拰姝ｅ父鍙楀嚮銆?
-		// 涓€鏃﹀脊鍙嶆垚绔嬶紝鏈鍛戒腑涓嶅啀杩涘叆鏅€氫激瀹冲熬閾撅紝鑰屾槸鐩存帴鏀瑰啓鎴愬脊鍙嶇粨鏋溿€?
-		bWasParried = true;
+		// 弹反在伤害效果发出之前结算。只扣双方现有资源，避免余额不足时透支到下次恢复。
+		const float ParryCost = FMath::Max(DefenseConfig.ParryVigorCost, 0.0f);
+		const float DefenderVigorSpent = UAOCombatAttributeSet::SpendAvailable(*TargetASC, UAOCombatAttributeSet::GetVigorAttribute(), ParryCost);
+		const float AttackerVigorSpent = UAOCombatAttributeSet::SpendAvailable(*SourceASC, UAOCombatAttributeSet::GetVigorAttribute(),
+			ParryCost + FMath::Max(DefenseConfig.ParryAttackerExtraVigorCost, 0.0f));
+		const FGameplayAttribute Stamina = UAOCombatAttributeSet::GetStaminaAttribute();
+		const float AttackerStaminaSpent = UAOCombatAttributeSet::SpendAvailable(*SourceASC, Stamina, DefenseConfig.ParryAttackerStaminaDamage);
+		UE_LOG(LogAegisOdysseyCombatTrace, Log,
+			TEXT("[CombatTrace][Manager] Result=Parry Target=%s DefenderVigorSpent=%.2f AttackerVigorSpent=%.2f AttackerStaminaSpent=%.2f"),
+			*GetNameSafe(TargetAvatarActor), DefenderVigorSpent, AttackerVigorSpent, AttackerStaminaSpent);
 		SendCombatEvent(
 			TargetAvatarActor,
 			AOCombatEventTags::GameplayEvent_Combat_Block_ParrySuccess,
 			SourceAvatarActor,
 			TargetAvatarActor,
 			EffectCauserActor,
-			DefenseConfig.ParryVigorCost);
+			DefenderVigorSpent);
 
 		bool bAttackerBrokenByParry = false;
 		if (UAOCharacterCombatManagerComponent* SourceCombatManager = SourceAvatarActor->FindComponentByClass<UAOCharacterCombatManagerComponent>())
 		{
-			// 寮瑰弽鍛戒腑鐨勪氦浜掓牳蹇冧笉鍙槸鈥滃彇娑堣繖娆′激瀹斥€濓紝杩樿瀵硅繘鏀绘柟杩涜姝ｅ紡璧勬簮涓庡姩浣滄墦鏂鐞嗐€?
-			SourceCombatManager->InterruptAllAbilities(SourceASC);
-			SourceCombatManager->HandleParriedReaction();
+			// 直接扣属性不会触发伤害效果的回调。本击打空韧性时交给既有破韧与恢复流程。
+			if (AttackerStaminaSpent > 0.0f && SourceASC->GetNumericAttribute(Stamina) <= 0.0f)
+			{
+				SourceCombatManager->HandleBrokenState(TargetAvatarActor, TargetAvatarActor, SourceObject);
+			}
+			else
+			{
+				SourceCombatManager->HandleParriedReaction(AttackerStaminaSpent);
+			}
 			bAttackerBrokenByParry = SourceASC->HasMatchingGameplayTag(AOStateTags::State_Combat_Broken);
 		}
 		else
 		{
-			InterruptAllAbilities(SourceASC);
+			InterruptCombatActions(SourceASC);
 		}
 
 		FAOCombatResultMessage ResultMessage;
@@ -273,8 +378,8 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 		ResultMessage.SkillTag = AttackedInfo.SkillTag;
 		ResultMessage.WeaponTag = AttackedInfo.WeaponTag;
 		ResultMessage.DamageTypeTags = AttackedInfo.DamageTypeTags;
-		ResultMessage.StaminaDamage = DefenseConfig.ParryAttackerStaminaDamage;
-		ResultMessage.VigorCost = DefenseConfig.ParryVigorCost;
+		ResultMessage.StaminaDamage = AttackerStaminaSpent;
+		ResultMessage.VigorCost = DefenderVigorSpent;
 		ResultMessage.HitResult = AttackedInfo.HitResult;
 		BroadcastCombatResult(ResultMessage);
 		const FGameplayEffectContextHandle CueEffectContext = BuildCombatCueEffectContext(
@@ -304,74 +409,13 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 		return;
 	}
 
-	if (bIsFullBlock)
+	if (bWasBlocked)
 	{
-		bWasBlocked = true;
-		SendCombatEvent(
-			TargetAvatarActor,
-			AOCombatEventTags::GameplayEvent_Combat_Block_FullBlockSuccess,
-			SourceAvatarActor,
-			TargetAvatarActor,
-			EffectCauserActor,
-			DefenseConfig.FullBlockVigorCost);
-
-		const bool bTargetBroken = TargetASC->HasMatchingGameplayTag(AOStateTags::State_Combat_Broken);
-		UE_LOG(LogAegisOdysseyCombatTrace, Warning, TEXT("[CombatTrace][Manager] Result=Blocked Target=%s"), *GetNameSafe(TargetAvatarActor));
-		FAOCombatResultMessage ResultMessage;
-		ResultMessage.ResultType = EAOCombatResultType::Blocked;
-		ResultMessage.FloatingTextType = EAOCombatFloatingTextType::None;
-		ResultMessage.bShouldDisplayFloatingText = false;
-		ResultMessage.bWasBlocked = true;
-		ResultMessage.bTargetBroken = bTargetBroken;
-		ResultMessage.Instigator = SourceAvatarActor;
-		ResultMessage.Target = TargetAvatarActor;
-		ResultMessage.EffectCauser = EffectCauserActor;
-		ResultMessage.CueTag = AOCombatCueTags::GameplayCue_Combat_Block;
-		ResultMessage.AttackTag = AttackedInfo.AttackTag;
-		ResultMessage.SkillTag = AttackedInfo.SkillTag;
-		ResultMessage.WeaponTag = AttackedInfo.WeaponTag;
-		ResultMessage.DamageTypeTags = AttackedInfo.DamageTypeTags;
-		ResultMessage.StaminaDamage = DefenseConfig.BlockStaminaDamage;
-		ResultMessage.VigorCost = DefenseConfig.FullBlockVigorCost;
-		ResultMessage.HitResult = AttackedInfo.HitResult;
-		BroadcastCombatResult(ResultMessage);
-
-		const FGameplayEffectContextHandle CueEffectContext = BuildCombatCueEffectContext(
-			SourceAvatarActor,
-			ResultMessage.EffectCauser,
-			const_cast<UObject*>(SourceObject),
-			&AttackedInfo.HitResult,
-			ResultMessage.AttackTag,
-			ResultMessage.SkillTag,
-			ResultMessage.WeaponTag,
-			ResultMessage.DamageTypeTags,
-			false,
-			true,
-			false,
-			false,
-			bTargetBroken);
-		ExecuteCombatCue(
-			TargetASC,
-			ResultMessage.CueTag,
-			&CueEffectContext,
-			&AttackedInfo.HitResult,
-			SourceAvatarActor,
-			ResultMessage.EffectCauser,
-			const_cast<UObject*>(SourceObject),
-			0.0f);
-
-		return;
-	}
-	else if (bIsPartialBlock)
-	{
-		bWasBlocked = true;
-		SendCombatEvent(
-			TargetAvatarActor,
-			AOCombatEventTags::GameplayEvent_Combat_Block_PartialBlockSuccess,
-			SourceAvatarActor,
-			TargetAvatarActor,
-			EffectCauserActor,
-			DefenseConfig.PartialBlockVigorCost);
+		// 能力仍能区分动画窗口与持续举防；两者都让这次接触进入下方的减伤命中链。
+		SendCombatEvent(TargetAvatarActor,
+			bHasBlockWindow ? AOCombatEventTags::GameplayEvent_Combat_Block_FullBlockSuccess : AOCombatEventTags::GameplayEvent_Combat_Block_PartialBlockSuccess,
+			SourceAvatarActor, TargetAvatarActor, EffectCauserActor,
+			bHasBlockWindow ? DefenseConfig.FullBlockVigorCost : DefenseConfig.PartialBlockVigorCost);
 	}
 
 	FGameplayEffectContextHandle ContextHandle = SourceASC->MakeEffectContext();
@@ -417,10 +461,10 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 		AOContext->SetDamageTypeTags(AttackedInfo.DamageTypeTags);
 		AOContext->SetAttackEffectProfile(AttackEffectProfile);
 		AOContext->SetWasBlocked(bWasBlocked);
-		AOContext->SetWasParried(bWasParried);
 		AOContext->SetHitInvulnerability(bHitInvulnerability);
 	}
 
+	float DirectHealthLoss = 0.0f;
 	for (const TSubclassOf<UGameplayEffect>& EffectClass : AttackedInfo.MetaGameplayEffects)
 	{
 		// CombatManager 涓嶇洿鎺ュ湪杩欓噷鏀圭敓鍛藉€硷紝
@@ -431,17 +475,35 @@ void UAOCharacterCombatManagerComponent::ApplyDamageToTarget(const FAttackedInfo
 			UE_LOG(
 				LogAegisOdysseyCombatTrace,
 				Warning,
-				TEXT("[CombatTrace][Manager] Apply meta effect. Source=%s Target=%s Effect=%s bWasBlocked=%s bWasParried=%s"),
+				TEXT("[CombatTrace][Manager] Apply meta effect. Source=%s Target=%s Effect=%s bWasBlocked=%s"),
 				*GetNameSafe(SourceAvatarActor),
 				*GetNameSafe(TargetAvatarActor),
 				*GetNameSafe(EffectClass.Get()),
-				bWasBlocked ? TEXT("true") : TEXT("false"),
-				bWasParried ? TEXT("true") : TEXT("false"));
+				bWasBlocked ? TEXT("true") : TEXT("false"));
+			// 周期效果即使施加时立即跳伤，也只是这次接触附带的状态。读取即时效果前后的实际生命值，避免把它或溢出伤害算成重创。
+			const bool bInstant = SpecHandle.Data->Def->DurationPolicy == EGameplayEffectDurationType::Instant;
+			const float Before = bInstant ? TargetASC->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()) : 0.0f;
 			SourceASC->ApplyGameplayEffectSpecToTarget(*SpecHandle.Data.Get(), TargetASC);
+			if (bInstant)
+			{
+				DirectHealthLoss += FMath::Max(0.0f, Before - TargetASC->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()));
+			}
 		}
+	}
+	// 同一接触可附带多种效果。格挡反馈只播一次，以本次直接命中实际损失的生命为强度。
+	if (bWasBlocked)
+	{
+		ExecuteCombatCue(TargetASC, AOCombatCueTags::GameplayCue_Combat_Block, &ContextHandle,
+			&AttackedInfo.HitResult, SourceAvatarActor, EffectCauserActor, const_cast<UObject*>(SourceObject), DirectHealthLoss);
+	}
+	if (auto* Messages = UAOCombatMessageSubsystem::Get(this))
+	{
+		Messages->OnAttackImpact.Broadcast(SourceAvatarActor, TargetAvatarActor, DirectHealthLoss, bWasBlocked);
 	}
 }
 
+// 权威端先按实际受击强度与当前反应判定是否接收；清理旧反应并打断旧能力后，取得受击来源的锁。
+// 向共享 GA 传入方向与等级，找不到可激活能力时立即退还该来源，破韧等其他来源不受影响。
 void UAOCharacterCombatManagerComponent::HandleConfirmedHitReact(const FAOGameplayEffectContext& EffectContext, const float FinalDamage)
 {
 	if (GetOwner() == nullptr || !GetOwner()->HasAuthority() || bIsParriedReacting)
@@ -479,9 +541,9 @@ void UAOCharacterCombatManagerComponent::HandleConfirmedHitReact(const FAOGamepl
 	}
 
 	EndHitReactState();
-	InterruptAllAbilities(TargetASC);
+	InterruptCombatActions(TargetASC);
 	ApplyHitReactState(StateTag, true);
-	SetOwnerControlLocked(true);
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::HitReactSourceId, true);
 
 	FGameplayEventData Payload;
 	Payload.EventTag = AOCombatEventTags::GameplayEvent_Combat_HitReact_Activate;
@@ -498,49 +560,54 @@ void UAOCharacterCombatManagerComponent::HandleConfirmedHitReact(const FAOGamepl
 	TargetDataHandle.Data.Add(TSharedPtr<FGameplayAbilityTargetData>(HitReactData));
 	Payload.TargetData = TargetDataHandle;
 
-	UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwnerCharacter, Payload.EventTag, Payload);
+	if (TargetASC->HandleGameplayEvent(Payload.EventTag, &Payload) == 0)
+	{
+		EndHitReactState();
+	}
 }
 
-void UAOCharacterCombatManagerComponent::HandleParriedReaction()
+// 破韧期间不接收被弹反反应；先清掉旧反应和旧能力，避免旧 GA 的结束回调撤销新反应。
+// 随后登记标签及移动锁并触发共享 GA；能力未接收时回收自己的状态，不能留下无执行者的锁。
+// 先释放先前的反应，再打断攻击并上锁；将实际韧性损失转给反应能力，无法播放时立即解锁。
+void UAOCharacterCombatManagerComponent::HandleParriedReaction(float StaminaSpent)
 {
 	if (GetOwner() == nullptr || !GetOwner()->HasAuthority() || bIsBroken)
 	{
 		return;
 	}
 
-	// 鍏堟竻鐞嗘棫瀹氭椂鍣紝閬垮厤杩炵画瑙﹀彂鏃跺嚭鐜扮姸鎬佹椂闀垮彔鍔犳垨鎻愬墠鎭㈠銆?
-	if (UWorld* World = GetWorld())
-	{
-		World->GetTimerManager().ClearTimer(ParriedReactionTimerHandle);
-	}
 
+	EndParriedReaction();
+	AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner());
+	UAbilitySystemComponent* AbilitySystemComponent = OwnerCharacter ? OwnerCharacter->GetAbilitySystemComponent() : nullptr;
+	if (!AbilitySystemComponent)
+	{
+		return;
+	}
+	InterruptCombatActions(AbilitySystemComponent);
 	bIsParriedReacting = true;
 	ApplyPersistentControlState(
 		AOCharacterCombatManagerComponentPrivate::ParriedSourceId,
 		AOCharacterCombatManagerComponentPrivate::MakeControlLockTags(AOStateTags::State_Combat_Parried),
 		true);
-	SetOwnerControlLocked(true);
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::ParriedSourceId, true);
 
-	// 琚脊鍙嶅弽搴旂殑鐩爣鏄€滅珛鍗虫墦鏂綘褰撳墠鍔ㄤ綔骞惰浣犵煭鏆傚兊鐩粹€濓紝
-	// 鎵€浠ヨ繖閲屼細鍚屾椂娓呰兘鍔涖€侀攣杈撳叆銆佸仠绉诲姩銆?
-	if (UAbilitySystemComponent* AbilitySystemComponent = Cast<AAOCharacter>(GetOwner()) != nullptr
-		? Cast<AAOCharacter>(GetOwner())->GetAbilitySystemComponent()
-		: nullptr)
-	{
-		InterruptAllAbilities(AbilitySystemComponent);
-	}
-
-	if (AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner()))
+	if (OwnerCharacter)
 	{
 		FGameplayEventData Payload;
 		Payload.EventTag = AOCombatEventTags::GameplayEvent_Combat_ParriedReact_Activate;
 		Payload.Instigator = OwnerCharacter;
 		Payload.Target = OwnerCharacter;
-		Payload.EventMagnitude = DefenseConfig.ParryAttackerStaminaDamage;
-		UAbilitySystemBlueprintLibrary::SendGameplayEventToActor(OwnerCharacter, Payload.EventTag, Payload);
+		Payload.EventMagnitude = StaminaSpent;
+		if (AbilitySystemComponent->HandleGameplayEvent(Payload.EventTag, &Payload) == 0)
+		{
+			EndParriedReaction();
+		}
 	}
 }
 
+// 权威端刷新破韧恢复时间并结束被弹反状态；广播破韧结果、取得来源锁后再打断其他能力。
+// 重入只刷新同一来源和定时器，不增加控制器计数；角色有效时同步广播战斗表现。
 void UAOCharacterCombatManagerComponent::HandleBrokenState(
 	AActor* InstigatorActor,
 	AActor* EffectCauserActor,
@@ -553,17 +620,13 @@ void UAOCharacterCombatManagerComponent::HandleBrokenState(
 
 	if (UWorld* World = GetWorld())
 	{
-		// 鐮撮煣浼樺厛绾ч珮浜庤寮瑰弽纭洿銆?
-		// 涓€鏃︽寮忚繘鍏ョ牬闊э紝鏃х殑琚脊鍙嶅畾鏃跺櫒鍜岀牬闊у畾鏃跺櫒閮借閲嶆柊鏀舵潫銆?
-		World->GetTimerManager().ClearTimer(ParriedReactionTimerHandle);
 		World->GetTimerManager().ClearTimer(BrokenStateTimerHandle);
 	}
 
 	EndParriedReaction();
 	bIsBroken = true;
 
-	// 鐮撮煣鏄竴涓嫭绔嬫寮忕粨鏋溿€?
-	// 鍗充娇鍚庣画鍔ㄧ敾琛ㄧ幇杩樻病鎺ュ畬锛岃繖閲屼篃瑕佸厛鎶婃秷鎭笌 Cue 鐨勬敹鍙ｇ偣鍥哄畾涓嬫潵銆?
+	// 破韧的状态消息先于能力打断发出，让监听方看到的是正式战斗结果。
 	FAOCombatResultMessage ResultMessage;
 	ResultMessage.ResultType = EAOCombatResultType::Broken;
 	ResultMessage.FloatingTextType = EAOCombatFloatingTextType::Broken;
@@ -579,19 +642,18 @@ void UAOCharacterCombatManagerComponent::HandleBrokenState(
 		AOCharacterCombatManagerComponentPrivate::BrokenSourceId,
 		AOCharacterCombatManagerComponentPrivate::MakeControlLockTags(AOStateTags::State_Combat_Broken),
 		true);
-	SetOwnerControlLocked(true);
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::BrokenSourceId, true);
 
 	if (UAbilitySystemComponent* AbilitySystemComponent = Cast<AAOCharacter>(GetOwner()) != nullptr
 		? Cast<AAOCharacter>(GetOwner())->GetAbilitySystemComponent()
 		: nullptr)
 	{
-		InterruptAllAbilities(AbilitySystemComponent);
+		InterruptCombatActions(AbilitySystemComponent);
 	}
 
 	if (UWorld* World = GetWorld())
 	{
-		// 褰撳墠鏂规涓殑鐮撮煣鎭㈠璇箟鏄€滈攣瀹氫竴娈垫椂闂村悗鐩存帴鍥炴弧闊ф€р€濓紝
-		// 鎵€浠ヨ繖閲屼娇鐢ㄤ竴娆℃€у畾鏃跺櫒锛屽湪缁撴潫鏃剁粺涓€鎭㈠銆?
+		// 破韧到期统一清理来源并补满韧性；重复破韧刷新同一个定时器。
 		World->GetTimerManager().SetTimer(
 			BrokenStateTimerHandle,
 			this,
@@ -631,6 +693,7 @@ void UAOCharacterCombatManagerComponent::HandleBrokenState(
 	}
 }
 
+// 没有被弹反反应时不改变任何状态；否则清掉自己的标签与锁，其他来源由各自结束路径负责。
 void UAOCharacterCombatManagerComponent::EndParriedReaction()
 {
 	if (!bIsParriedReacting)
@@ -638,20 +701,16 @@ void UAOCharacterCombatManagerComponent::EndParriedReaction()
 		return;
 	}
 
-	// 鍙竻鐞嗗睘浜庘€滆寮瑰弽纭洿鈥濊繖涓€鏉ユ簮鐨勬寔涔呯姸鎬併€?
-	// 濡傛灉瑙掕壊姝ゆ椂宸茬粡杩涘叆鐮撮煣锛屽氨涓嶈兘鍦ㄨ繖閲屾妸鎬绘帶鍒堕攣鎻愬墠瑙ｅ紑銆?
 	bIsParriedReacting = false;
 	ApplyPersistentControlState(
 		AOCharacterCombatManagerComponentPrivate::ParriedSourceId,
 		FGameplayTagContainer(),
 		false);
 
-	if (!bIsBroken)
-	{
-		SetOwnerControlLocked(false);
-	}
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::ParriedSourceId, false);
 }
 
+// 定时器只收尾仍在运行的破韧：移除破韧标签及其锁，再通过属性效果补回韧性；受击锁仍独立保留。
 void UAOCharacterCombatManagerComponent::EndBrokenState()
 {
 	if (!bIsBroken)
@@ -659,13 +718,12 @@ void UAOCharacterCombatManagerComponent::EndBrokenState()
 		return;
 	}
 
-	// 鐮撮煣缁撴潫鏃讹紝褰撳墠鏂规瑕佹眰闊ф€ф潯鐩存帴琛ユ弧锛岃€屼笉鏄儚鍙嫾閭ｆ牱缂撴參鍛煎惛鎭㈠銆?
 	bIsBroken = false;
 	ApplyPersistentControlState(
 		AOCharacterCombatManagerComponentPrivate::BrokenSourceId,
 		FGameplayTagContainer(),
 		false);
-	SetOwnerControlLocked(false);
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::BrokenSourceId, false);
 
 	if (const AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner()))
 	{
@@ -673,20 +731,35 @@ void UAOCharacterCombatManagerComponent::EndBrokenState()
 		{
 			const float CurrentStamina = AbilitySystemComponent->GetNumericAttribute(UAOCombatAttributeSet::GetStaminaAttribute());
 			const float MaxStamina = AbilitySystemComponent->GetNumericAttribute(UAOCombatAttributeSet::GetMaxStaminaAttribute());
-			ApplyAttributeDelta(AbilitySystemComponent, UAOCombatAttributeSet::GetStaminaAttribute(), MaxStamina - CurrentStamina);
+			const float MissingStamina = MaxStamina - CurrentStamina;
+			if (!FMath::IsNearlyZero(MissingStamina))
+			{
+				AbilitySystemComponent->ApplyModToAttribute(UAOCombatAttributeSet::GetStaminaAttribute(), EGameplayModOp::Additive, MissingStamina);
+			}
 		}
 	}
 }
 
+// 清理本次受击的标签和来源锁；重复结束是幂等操作，不向控制器重复归还或侵占别人的计数。
 void UAOCharacterCombatManagerComponent::EndHitReactState()
 {
 	ApplyHitReactState(FGameplayTag(), false);
-	if (!bIsBroken && !bIsParriedReacting)
-	{
-		SetOwnerControlLocked(false);
-	}
+	ReleaseHitReactMoveLock();
 }
 
+// 动画只放开受击来源的移动限制，受击标签继续由能力的结束路径管理。
+void UAOCharacterCombatManagerComponent::ReleaseHitReactMoveLock()
+{
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::HitReactSourceId, false);
+}
+
+// 动画只放开被弹反来源的移动限制，不提前结束反应或解除仍存在的破韧锁。
+void UAOCharacterCombatManagerComponent::ReleaseParriedMoveLock()
+{
+	SetOwnerControlLocked(AOCharacterCombatManagerComponentPrivate::ParriedSourceId, false);
+}
+
+// 已配置的吸附通知仍负责选择目标。将修正点放在武器区间内，贴脸时停在原地，不往目标胶囊中心挤。
 bool UAOCharacterCombatManagerComponent::BeginCombatMagnetWindow(const FAOCombatMagnetWindowConfig& WindowConfig)
 {
 	if (WindowConfig.WarpTargetName.IsNone())
@@ -714,16 +787,78 @@ bool UAOCharacterCombatManagerComponent::BeginCombatMagnetWindow(const FAOCombat
 		DrawCombatMagnetDebug(*OwnerCharacter, WindowConfig, SearchForward, SelectedTarget);
 	}
 
-	if (SelectedTarget == nullptr)
+	const FVector2D Band = SelectedTarget ? FAOMeleeWeaponTrace::GetAttackDistanceBand(*OwnerCharacter, *SelectedTarget) : FVector2D::ZeroVector;
+	if (Band.Y <= 0.0)
 	{
 		MotionWarpingComponent->RemoveWarpTarget(WindowConfig.WarpTargetName);
 		return false;
 	}
 
-	MotionWarpingComponent->AddOrUpdateWarpTargetFromLocation(
-		WindowConfig.WarpTargetName,
-		SelectedTarget->GetActorLocation());
+	const FVector Origin = OwnerCharacter->GetActorLocation();
+	const FVector Offset = SelectedTarget->GetActorLocation() - Origin;
+	const double Advance = FMath::Max(0.0, Offset.Size2D() - (Band.X + Band.Y) * 0.5);
+	MotionWarpingComponent->AddOrUpdateWarpTargetFromLocationAndRotation(WindowConfig.WarpTargetName,
+		Origin + Offset.GetSafeNormal2D() * Advance, Offset.GetSafeNormal2D().Rotation());
 	return true;
+}
+
+float UAOCharacterCombatManagerComponent::ResolveLightAttackApproach(
+	const UAnimMontage& Montage, float StartTime, FName StartSection, FRotator& InOutFacing) const
+{
+	// 只调整站在地面上、拥有根运动的攻击。已有美术修正窗口自行控制位移，保留其编排。
+	const AAOCharacter* Character = Cast<AAOCharacter>(GetOwner());
+	if (!Character || !Character->GetCharacterMovement()->IsMovingOnGround() || !Montage.HasRootMotion())
+	{
+		return 1.0f;
+	}
+	TArray<FMotionWarpingWindowData> AuthoredWindows;
+	UMotionWarpingUtilities::GetMotionWarpingWindowsFromAnimation(&Montage, AuthoredWindows);
+	if (!AuthoredWindows.IsEmpty())
+	{
+		return 1.0f;
+	}
+	float SectionEnd = Montage.GetPlayLength();
+	const int32 Section = StartSection.IsNone() ? Montage.GetSectionIndexFromPosition(StartTime) : Montage.GetSectionIndex(StartSection);
+	if (Section != INDEX_NONE)
+	{
+		float SectionStart = 0.0f;
+		Montage.GetSectionStartAndEndTime(Section, SectionStart, SectionEnd);
+		StartTime = StartSection.IsNone() ? FMath::Max(StartTime, SectionStart) : SectionStart;
+	}
+	if (SectionEnd <= StartTime)
+	{
+		return 1.0f;
+	}
+
+	// 本段动画的水平净位移决定辅助预算。目标超出范围、被遮挡或没有有效武器时保留自由挥击。
+	const double Travel = Montage.ExtractRootMotionFromTrackRange(StartTime, SectionEnd, FAnimExtractContext(StartTime, true)).GetTranslation().Size2D();
+	const FVector2D ReferenceBand = FAOMeleeWeaponTrace::GetAttackDistanceBand(*Character, *Character);
+	if (ReferenceBand.Y <= 0.0 || Travel <= UE_KINDA_SMALL_NUMBER)
+	{
+		return 1.0f;
+	}
+	FAOCombatMagnetWindowConfig Query;
+	Query.SearchRadius = ReferenceBand.Y + Travel;
+	const AActor* Target = FindBestCombatMagnetTarget(*Character, Query, InOutFacing.Vector());
+	if (!Target)
+	{
+		return 1.0f;
+	}
+	const FVector Origin = Character->GetActorLocation();
+	const FVector Offset = Target->GetActorLocation() - Origin;
+	const FVector Direction = Offset.GetSafeNormal2D();
+	const FVector2D Band = FAOMeleeWeaponTrace::GetAttackDistanceBand(*Character, *Target);
+	if (Band.Y <= 0.0 || Offset.Size() > Band.Y + Travel)
+	{
+		return 1.0f;
+	}
+
+	// 起手锁定本刀的朝向和位移比例。GAS 的蒙太奇任务把比例应用到整段根运动，收招时自动恢复。
+	const double Advance = FMath::Clamp(Offset.Size2D() - (Band.X + Band.Y) * 0.5, 0.0, Travel);
+	InOutFacing = Direction.Rotation();
+	UE_LOG(LogAegisOdysseyCombatTrace, Log, TEXT("[MeleeSpacing] %s -> %s Montage=%s Distance=%.1f Band=%.1f..%.1f Forward=%.1f/%.1f"),
+		*GetNameSafe(Character), *GetNameSafe(Target), *Montage.GetName(), Offset.Size(), Band.X, Band.Y, Advance, Travel);
+	return Advance / Travel;
 }
 
 void UAOCharacterCombatManagerComponent::EndCombatMagnetWindow(const FName WarpTargetName)
@@ -840,20 +975,6 @@ FGameplayEffectContextHandle UAOCharacterCombatManagerComponent::BuildCombatCueE
 	return ContextHandle;
 }
 
-float UAOCharacterCombatManagerComponent::ApplyAttributeDelta(
-	UAbilitySystemComponent* AbilitySystemComponent,
-	const FGameplayAttribute& Attribute,
-	float DeltaValue) const
-{
-	if (AbilitySystemComponent == nullptr || !Attribute.IsValid() || FMath::IsNearlyZero(DeltaValue))
-	{
-		return AbilitySystemComponent != nullptr ? AbilitySystemComponent->GetNumericAttribute(Attribute) : 0.0f;
-	}
-
-	AbilitySystemComponent->ApplyModToAttribute(Attribute, EGameplayModOp::Additive, DeltaValue);
-	return AbilitySystemComponent->GetNumericAttribute(Attribute);
-}
-
 bool UAOCharacterCombatManagerComponent::IsWithinDefenseAngle(
 	const FVector& DefenderForward,
 	const FVector& IncomingDirection,
@@ -863,11 +984,22 @@ bool UAOCharacterCombatManagerComponent::IsWithinDefenseAngle(
 	return FVector::DotProduct(DefenderForward.GetSafeNormal2D(), IncomingDirection.GetSafeNormal2D()) >= CosThreshold;
 }
 
-bool UAOCharacterCombatManagerComponent::CanResolveCombatBetweenActors(const AActor* SourceActor, const AActor* TargetActor) const
+// 起手辅助使用控制器的敌我关系，同一 Pawn 蓝图切换控制器后仍能被正确识别。没有 AI 控制器时兼容原生敌人类。
+bool UAOCharacterCombatManagerComponent::IsCombatMagnetOpponent(const AActor* SourceActor, const AActor* TargetActor)
 {
 	if (SourceActor == nullptr || TargetActor == nullptr || SourceActor == TargetActor)
 	{
 		return false;
+	}
+
+	const APawn* SourcePawn = Cast<APawn>(SourceActor);
+	const APawn* TargetPawn = Cast<APawn>(TargetActor);
+	const auto* SourceBot = SourcePawn ? Cast<AAOAIPlayerBotController>(SourcePawn->GetController()) : nullptr;
+	const auto* TargetBot = TargetPawn ? Cast<AAOAIPlayerBotController>(TargetPawn->GetController()) : nullptr;
+	if (SourceBot || TargetBot)
+	{
+		return SourceBot ? SourceBot->GetTeamAttitudeTowards(*TargetActor) == ETeamAttitude::Hostile
+			: TargetBot->GetTeamAttitudeTowards(*SourceActor) == ETeamAttitude::Hostile;
 	}
 
 	const bool bSourceIsEnemy = SourceActor->IsA<AAOEnemy>();
@@ -878,15 +1010,20 @@ bool UAOCharacterCombatManagerComponent::CanResolveCombatBetweenActors(const AAc
 	return bSourceIsEnemy != bTargetIsEnemy;
 }
 
-void UAOCharacterCombatManagerComponent::InterruptAllAbilities(UAbilitySystemComponent* AbilitySystemComponent) const
+void UAOCharacterCombatManagerComponent::InterruptCombatActions(UAbilitySystemComponent* AbilitySystemComponent)
 {
+	// 先清预输入，防止中断通知开启下一段动作，再由 GAS 结束可中断能力并清掉剩余按键请求。
 	if (AbilitySystemComponent == nullptr)
 	{
 		return;
 	}
 
-	// 杩欓噷缁熶竴娓呯┖褰撳墠鑳藉姏鍜岃緭鍏ワ紝閬垮厤瑙掕壊鍦ㄧ牬闊?/ 琚脊鍙嶅悗浠嶇劧鎶婃棫鍔ㄤ綔缁х画鎾笅鍘汇€?
-	AbilitySystemComponent->CancelAllAbilities();
+	const FGameplayTagContainer ActionTags(AOGameplayTags::Ability_Behavior_InterruptibleByCombat);
+	if (UAOInputBufferComponent* InputBuffer = UAOInputBufferComponent::FindOInputBufferComponent(AbilitySystemComponent->GetAvatarActor()))
+	{
+		InputBuffer->ClearBufferedInput();
+	}
+	AbilitySystemComponent->CancelAbilities(&ActionTags);
 
 	if (UAOAbilitySystem* AOAbilitySystem = Cast<UAOAbilitySystem>(AbilitySystemComponent))
 	{
@@ -894,33 +1031,52 @@ void UAOCharacterCombatManagerComponent::InterruptAllAbilities(UAbilitySystemCom
 	}
 }
 
-void UAOCharacterCombatManagerComponent::SetOwnerControlLocked(bool bLocked) const
+// 同一来源重复取得或释放都不改变输入计数。集合从空变为非空时保存模式并取得一次控制权。
+// 最后一个来源退出时向原控制器归还一次；存活且移动仍为 MOVE_None 时才恢复原模式，当前已切到其他模式时不覆盖。
+void UAOCharacterCombatManagerComponent::SetOwnerControlLocked(FName SourceId, bool bLocked)
 {
 	AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner());
-	if (OwnerCharacter == nullptr)
+	if (!OwnerCharacter || SourceId.IsNone())
 	{
 		return;
 	}
-
-	if (AController* Controller = OwnerCharacter->GetController())
+	if (bLocked)
 	{
-		Controller->SetIgnoreMoveInput(bLocked);
+		const bool bAlreadyLocked = !ControlLockSources.IsEmpty();
+		ControlLockSources.Add(SourceId);
+		if (bAlreadyLocked)
+		{
+			return;
+		}
+		ControlLockedController = OwnerCharacter->GetController();
+		if (AController* Controller = ControlLockedController.Get())
+		{
+			Controller->SetIgnoreMoveInput(true);
+		}
+		if (UCharacterMovementComponent* Movement = OwnerCharacter->GetCharacterMovement())
+		{
+			MovementModeBeforeControlLock = Movement->MovementMode;
+			CustomMovementModeBeforeControlLock = Movement->CustomMovementMode;
+			Movement->StopMovementImmediately();
+			Movement->DisableMovement();
+		}
+		return;
 	}
-
-	if (UCharacterMovementComponent* MovementComponent = OwnerCharacter->GetCharacterMovement())
+	if (ControlLockSources.Remove(SourceId) == 0 || !ControlLockSources.IsEmpty())
 	{
-		if (bLocked)
-		{
-			// 閿佹帶鍒舵椂绔嬪嵆鍋滀笅骞跺叧闂Щ鍔紝閬垮厤瑙掕壊闈犳畫浣欓€熷害婊戝嚭鍘汇€?
-			MovementComponent->StopMovementImmediately();
-			MovementComponent->DisableMovement();
-		}
-		else if (MovementComponent->MovementMode == MOVE_None)
-		{
-			// 鎭㈠鎺у埗鏃跺彧鍦ㄥ綋鍓嶄粛鏄畬鍏ㄧ鐢ㄧЩ鍔ㄧ殑鎯呭喌涓嬫仮澶?Walking锛?
-			// 閬垮厤鎶婂叾浠栫郴缁熶富鍔ㄨ缃殑鐗规畩绉诲姩妯″紡寮鸿瑕嗙洊鎺夈€?
-			MovementComponent->SetMovementMode(MOVE_Walking);
-		}
+		return;
+	}
+	if (AController* Controller = ControlLockedController.Get())
+	{
+		Controller->SetIgnoreMoveInput(false);
+	}
+	ControlLockedController.Reset();
+	const UAbilitySystemComponent* ASC = OwnerCharacter->GetAbilitySystemComponent();
+	const UAOHealthAttributeSet* Health = ASC ? ASC->GetSet<UAOHealthAttributeSet>() : nullptr;
+	if (UCharacterMovementComponent* Movement = OwnerCharacter->GetCharacterMovement();
+		Movement && Movement->MovementMode == MOVE_None && (!Health || Health->GetHealth() > 0.0f))
+	{
+		Movement->SetMovementMode(MovementModeBeforeControlLock, CustomMovementModeBeforeControlLock);
 	}
 }
 
@@ -1051,26 +1207,22 @@ EAOHitReactLevel UAOCharacterCombatManagerComponent::ResolveHitReactLevel(
 	return EAOHitReactLevel::Ignore;
 }
 
+// 玩家和 AI 共用控制器的水平瞄准方向。没有控制器或镜头竖直时，回到角色的实际朝向。
 FVector UAOCharacterCombatManagerComponent::ResolveCombatMagnetSearchForward(const AAOCharacter& OwnerCharacter) const
 {
-	if (OwnerCharacter.IsPlayerControlled())
+	if (const AController* Controller = OwnerCharacter.GetController())
 	{
-		if (const AController* Controller = OwnerCharacter.GetController())
+		const FVector ControlForward = Controller->GetControlRotation().Vector().GetSafeNormal2D();
+		if (!ControlForward.IsNearlyZero())
 		{
-			FVector ControlForward = Controller->GetControlRotation().Vector();
-			ControlForward.Z = 0.0f;
-			if (!ControlForward.IsNearlyZero())
-			{
-				return ControlForward.GetSafeNormal();
-			}
+			return ControlForward;
 		}
 	}
 
-	FVector ActorForward = OwnerCharacter.GetActorForwardVector();
-	ActorForward.Z = 0.0f;
-	return ActorForward.GetSafeNormal();
+	return OwnerCharacter.GetActorForwardVector().GetSafeNormal2D();
 }
 
+// 先用重叠获取附近对象，再排除无效、背向和受遮挡目标。距离与瞄准偏差共同决定最合适的对象。
 AActor* UAOCharacterCombatManagerComponent::FindBestCombatMagnetTarget(
 	const AAOCharacter& OwnerCharacter,
 	const FAOCombatMagnetWindowConfig& WindowConfig,
@@ -1099,7 +1251,8 @@ AActor* UAOCharacterCombatManagerComponent::FindBestCombatMagnetTarget(
 		FMath::DegreesToRadians(FMath::Clamp(WindowConfig.SearchHalfAngleDegrees, 0.0f, 180.0f)));
 
 	AActor* BestTarget = nullptr;
-	float BestDistSq = FMath::Square(WindowConfig.SearchRadius);
+	const double MaxDistanceSq = FMath::Square(WindowConfig.SearchRadius);
+	double BestCost = TNumericLimits<double>::Max();
 
 	for (AActor* CandidateActor : OverlappedActors)
 	{
@@ -1108,7 +1261,7 @@ AActor* UAOCharacterCombatManagerComponent::FindBestCombatMagnetTarget(
 			continue;
 		}
 
-		if (!CanResolveCombatBetweenActors(&OwnerCharacter, CandidateActor))
+		if (!IsCombatMagnetOpponent(&OwnerCharacter, CandidateActor))
 		{
 			continue;
 		}
@@ -1126,15 +1279,19 @@ AActor* UAOCharacterCombatManagerComponent::FindBestCombatMagnetTarget(
 		}
 
 		const float DistSq = ToCandidate.SizeSquared();
-		const FVector ToCandidateDirection = ToCandidate.GetSafeNormal();
-		if (FVector::DotProduct(SearchForward, ToCandidateDirection) < CosThreshold)
+		const double Alignment = FVector::DotProduct(SearchForward, ToCandidate.GetSafeNormal());
+		if (DistSq > MaxDistanceSq || Alignment < CosThreshold)
 		{
 			continue;
 		}
 
-		if (DistSq < BestDistSq)
+		const double Cost = DistSq * FMath::Square(2.0 - Alignment);
+		FCollisionQueryParams Occlusion(SCENE_QUERY_STAT(MeleeApproachVisibility), false, &OwnerCharacter);
+		Occlusion.AddIgnoredActor(CandidateActor);
+		if (Cost < BestCost && !OwnerCharacter.GetWorld()->LineTraceTestByChannel(
+			OwnerCharacter.GetActorLocation(), CandidateActor->GetActorLocation(), ECC_Visibility, Occlusion))
 		{
-			BestDistSq = DistSq;
+			BestCost = Cost;
 			BestTarget = CandidateActor;
 		}
 	}

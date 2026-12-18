@@ -48,7 +48,9 @@ protected:
 	void UnbindHealthSource();
 	void EnsureWidgetComponent();
 	void EnsureTargetHealthBarViewModel();
+	// 将目标的血条数据源交给控件。专用血条接收模型引用，通用控件按配置的名称绑定。
 	void BindViewModelToWidget();
+	// 结束观察时从原来的入口解除引用，避免界面继续显示已经离场的目标。
 	void ClearViewModelFromWidget();
 	void RefreshTargetHealthBarViewModel();
 	void RefreshRenderVisibility();
@@ -63,6 +65,7 @@ private:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "AO|Target Health Bar", meta = (AllowPrivateAccess = "true"))
 	TSubclassOf<UUserWidget> HealthBarWidgetClass;
 
+	// 通用控件的手动数据源名称。由蓝图配置，绑定和清理时对称使用。专用血条通过自己的属性取值。
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "AO|Target Health Bar", meta = (AllowPrivateAccess = "true"))
 	FName TargetHealthBarViewModelName = TEXT("TargetHealthBar");
 

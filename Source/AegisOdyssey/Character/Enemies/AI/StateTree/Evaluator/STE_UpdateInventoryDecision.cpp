@@ -1,4 +1,5 @@
 #include "STE_UpdateInventoryDecision.h"
+#include "AegisOdyssey/Character/Enemies/AI/AOAIInventoryRuntimeUseLibrary.h"
 
 #include "AbilitySystemComponent.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Combat/AOCombatAttributeSet.h"
@@ -37,73 +38,8 @@ void ResetInventoryDecisionOutputs(FUpdateInventoryDecisionInstanceData& Instanc
 	InstanceData.CurrentSubmittedInventoryDecision = FAOAIInventoryDecisionResult();
 }
 
-float EvaluateInventoryDecisionResponseCurveFactor(const FAOAIDecisionResponseCurveFactor& Factor, const float RawInput)
-{
-	if (!Factor.bEnabled || FMath::IsNearlyZero(Factor.Weight))
-	{
-		return 0.0f;
-	}
-
-	float EvaluatedInput = (RawInput * Factor.InputScale) + Factor.InputBias;
-	if (Factor.bClampInput)
-	{
-		const float ClampMin = FMath::Min(Factor.InputClampRange.X, Factor.InputClampRange.Y);
-		const float ClampMax = FMath::Max(Factor.InputClampRange.X, Factor.InputClampRange.Y);
-		EvaluatedInput = FMath::Clamp(EvaluatedInput, ClampMin, ClampMax);
-	}
-
-	const FRichCurve* RichCurve = Factor.ResponseCurve.GetRichCurveConst();
-	const bool bHasValidCurve = (RichCurve != nullptr) && (RichCurve->GetNumKeys() > 0);
-	const float FinalValue = bHasValidCurve ? RichCurve->Eval(EvaluatedInput, 0.0f) : EvaluatedInput;
-	return FinalValue * Factor.Weight;
-}
-
-float EvaluateInventoryDecisionAttributeIntervalFactor(
-	const UAOAIDecisionComponent& DecisionComponent,
-	const FAOAIDecisionAttributeIntervalFactor& Factor)
-{
-	if (!Factor.bEnabled || FMath::IsNearlyZero(Factor.Weight) || !Factor.NumeratorAttribute.IsValid())
-	{
-		return 0.0f;
-	}
-
-	const float NumeratorValue = DecisionComponent.GetAttributeValue(Factor.NumeratorAttribute);
-	float DenominatorValue = Factor.ManualDenominator;
-	if (Factor.DenominatorAttribute.IsValid())
-	{
-		const float RuntimeDenominatorValue = DecisionComponent.GetAttributeValue(Factor.DenominatorAttribute);
-		if (RuntimeDenominatorValue > KINDA_SMALL_NUMBER)
-		{
-			DenominatorValue = RuntimeDenominatorValue;
-		}
-	}
-
-	DenominatorValue = FMath::Max(KINDA_SMALL_NUMBER, DenominatorValue);
-	const float NormalizedValue = NumeratorValue / DenominatorValue;
-
-	const float MinValue = FMath::Min(Factor.RangeMin, Factor.RangeMax);
-	const float MaxValue = FMath::Max(Factor.RangeMin, Factor.RangeMax);
-	if (NormalizedValue < MinValue || NormalizedValue > MaxValue)
-	{
-		return 0.0f;
-	}
-
-	float Alpha = 1.0f;
-	if (!FMath::IsNearlyEqual(MinValue, MaxValue))
-	{
-		Alpha = FMath::GetRangePct(MinValue, MaxValue, NormalizedValue);
-	}
-
-	Alpha = FMath::Clamp(Alpha, 0.0f, 1.0f);
-	const float ProximityRatio = Factor.bHigherScoreNearMin ? (1.0f - Alpha) : Alpha;
-
-	const FRichCurve* RichCurve = Factor.ResponseCurve.GetRichCurveConst();
-	const bool bHasValidCurve = (RichCurve != nullptr) && (RichCurve->GetNumKeys() > 0);
-	const float FinalRatio = bHasValidCurve ? RichCurve->Eval(ProximityRatio, ProximityRatio) : ProximityRatio;
-	return FinalRatio * Factor.Weight;
-}
-
-float ComputeInventoryDesire(
+// 逐项累加整数贡献，截断范围后输出欲望。负分保留，供最终结算与调试查看。
+int32 ComputeInventoryDesire(
 	const UAOAIDecisionComponent& DecisionComponent,
 	const FAOAIDecisionCombatFacts& CombatFacts,
 	const FAOAIInventoryDecisionFacts& InventoryDecisionFacts,
@@ -117,16 +53,16 @@ float ComputeInventoryDesire(
 		CurrentWorldTimeSeconds,
 		Definition.RecentDamageWindowSeconds);
 
-	float Desire = Definition.BaseDesire;
-	Desire += CadenceAlpha * Definition.CadenceWeight;
-	Desire += EvaluateInventoryDecisionResponseCurveFactor(Definition.HealthRatioFactor, InventoryDecisionFacts.HealthRatio);
-	Desire += EvaluateInventoryDecisionResponseCurveFactor(Definition.StaminaRatioFactor, InventoryDecisionFacts.StaminaRatio);
-	Desire += EvaluateInventoryDecisionResponseCurveFactor(Definition.DistanceFactor, InventoryDecisionFacts.TargetDistance);
-	Desire += EvaluateInventoryDecisionResponseCurveFactor(Definition.RecentDamageFactor, RecentDamageRatio);
+	int64 Desire = Definition.BaseDesire;
+	Desire += AOAIDecision::RoundPoints(static_cast<double>(CadenceAlpha) * Definition.CadenceWeight);
+	Desire += AOAIDecision::EvaluateResponsePoints(Definition.HealthRatioFactor, InventoryDecisionFacts.HealthRatio);
+	Desire += AOAIDecision::EvaluateResponsePoints(Definition.StaminaRatioFactor, InventoryDecisionFacts.StaminaRatio);
+	Desire += AOAIDecision::EvaluateResponsePoints(Definition.DistanceFactor, InventoryDecisionFacts.TargetDistance);
+	Desire += AOAIDecision::EvaluateResponsePoints(Definition.RecentDamageFactor, RecentDamageRatio);
 
 	for (const FAOAIDecisionAttributeIntervalFactor& AttributeFactor : Definition.AttributeIntervalFactors)
 	{
-		Desire += EvaluateInventoryDecisionAttributeIntervalFactor(DecisionComponent, AttributeFactor);
+		Desire += AOAIDecision::EvaluateAttributePoints(DecisionComponent, AttributeFactor);
 	}
 
 	for (const FAOAIDecisionTagScoreFactor& TagFactor : Definition.TargetStateTagFactors)
@@ -142,39 +78,13 @@ float ComputeInventoryDesire(
 		}
 	}
 
-	return Desire;
+	return static_cast<int32>(FMath::Clamp<int64>(Desire, MIN_int32, MAX_int32));
 }
 
-float ComputeInventoryScore(
-	const FAOAIInventoryDesireDefinition& Definition,
-	const FGameplayTag& DesiredTag,
-	const float Desire,
-	const float TimeSinceLastExecution,
-	const FAOAIInventoryDecisionExecutionRecord& ExecutionRecord)
-{
-	float Score = Desire;
-
-	if (TimeSinceLastExecution < Definition.CooldownSeconds)
-	{
-		Score *= Definition.CooldownPenaltyMultiplier;
-	}
-
-	if (ExecutionRecord.LastExecutedActionTag.IsValid())
-	{
-		if (ExecutionRecord.LastExecutedActionTag.MatchesTagExact(DesiredTag))
-		{
-			Score -= Definition.RepeatPenalty * ExecutionRecord.RepeatedActionCount;
-		}
-		else
-		{
-			Score += Definition.SwitchBonus;
-		}
-	}
-
-	return FMath::Max(0.0f, Score);
-}
 }
 
+// 读战斗属性与库存可用性，对配置允许的候选算分，送入现有提交流程并读取已提交结果。
+// 拾取、交换或装备会改变库存，因此每轮重新核对准备武器的候选。
 void FSTE_UpdateInventoryDecision::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -218,7 +128,7 @@ void FSTE_UpdateInventoryDecision::Tick(FStateTreeExecutionContext& Context, con
 		DecisionComponent->GetInventoryRuntimeStates();
 
 	TSet<FGameplayTag> EvaluatedDesiredTags;
-	float BestScore = 0.0f;
+	int32 BestScore = 0;
 	FGameplayTag BestDesiredTag;
 
 	for (const FAOAIInventoryDesireDefinition& Definition : InventoryDesireDefinitions)
@@ -231,12 +141,24 @@ void FSTE_UpdateInventoryDecision::Tick(FStateTreeExecutionContext& Context, con
 		EvaluatedDesiredTags.Add(Definition.DesiredTag);
 
 		FAOAIInventoryDecisionRuntimeState& RuntimeState = InventoryRuntimeStates.FindOrAdd(Definition.DesiredTag);
-		RuntimeState.Desire = 0.0f;
-		RuntimeState.Score = 0.0f;
+		RuntimeState.Desire = 0;
+		RuntimeState.Score = 0;
 
 		if (Definition.bRequireTarget && !InventoryDecisionFacts.bHasTarget)
 		{
 			continue;
+		}
+
+		if (Definition.bPrepareWeaponFromQuickBar)
+		{
+			FAOAIInventoryUseCommand Search;
+			Search.CommandType = EAOAIInventoryUseCommandType::QuickBarSearch;
+			Search.ItemQuery.SemanticTag = Definition.DesiredTag;
+			FAOAIResolvedInventoryUseTarget AvailableWeapon;
+			if (CombatFacts.bHasEquippedWeapon || !UAOAIInventoryRuntimeUseLibrary::TryResolveUseCommand(OwnerPawn, Search, AvailableWeapon))
+			{
+				continue;
+			}
 		}
 
 		const float TimeSinceLastExecution = (RuntimeState.LastExecutedTime < 0.0f || CurrentWorldTimeSeconds < 0.0f)
@@ -249,17 +171,17 @@ void FSTE_UpdateInventoryDecision::Tick(FStateTreeExecutionContext& Context, con
 			Definition,
 			TimeSinceLastExecution,
 			CurrentWorldTimeSeconds);
-		RuntimeState.Score = ComputeInventoryScore(
-			Definition,
-			Definition.DesiredTag,
-			RuntimeState.Desire,
-			TimeSinceLastExecution,
-			DecisionComponent->GetInventoryDecisionExecutionRecord());
+		const FAOAIInventoryDecisionExecutionRecord& ExecutionRecord = DecisionComponent->GetInventoryDecisionExecutionRecord();
+		// 仅统计同一库存意图的完成记录。切换奖励仍看上一次成功执行的库存动作。
+		const FGameplayTag& LastAction = ExecutionRecord.LastExecutedActionTag;
+		const int32 SwitchPoints = LastAction.IsValid() && !LastAction.MatchesTagExact(Definition.DesiredTag) ? Definition.SwitchBonus : 0;
+		RuntimeState.Score = AOAIDecision::ScoreAction(RuntimeState.Desire,
+			DecisionComponent->CountRecentActionExecutions(Definition.DesiredTag, true), Definition.RepeatPenalty, SwitchPoints);
 
 		UE_LOG(
 			LogStateTree,
 			Log,
-			TEXT("FSTE_UpdateInventoryDecision::Tick DesireTag=%s Desire=%.3f Score=%.3f TimeSinceLastExecution=%.3f HasTarget=%s"),
+			TEXT("FSTE_UpdateInventoryDecision::Tick DesireTag=%s Desire=%d Score=%d TimeSinceLastExecution=%.3f HasTarget=%s"),
 			*Definition.DesiredTag.ToString(),
 			RuntimeState.Desire,
 			RuntimeState.Score,
@@ -274,19 +196,19 @@ void FSTE_UpdateInventoryDecision::Tick(FStateTreeExecutionContext& Context, con
 	}
 
 	FAOAIInventoryDecisionResult EvaluationInventoryDecisionResult;
-	if (BestDesiredTag.IsValid() && BestScore > 0.0f)
+	if (BestDesiredTag.IsValid() && BestScore > 0)
 	{
 		const FAOAIInventoryDecisionRuntimeState* RuntimeState = InventoryRuntimeStates.Find(BestDesiredTag);
 		EvaluationInventoryDecisionResult.bHasAction = true;
 		EvaluationInventoryDecisionResult.ActionTag = BestDesiredTag;
-		EvaluationInventoryDecisionResult.Desire = RuntimeState ? RuntimeState->Desire : 0.0f;
+		EvaluationInventoryDecisionResult.Desire = RuntimeState ? RuntimeState->Desire : 0;
 		EvaluationInventoryDecisionResult.Score = RuntimeState ? RuntimeState->Score : BestScore;
 	}
 
 	UE_LOG(
 		LogStateTree,
 		Log,
-		TEXT("FSTE_UpdateInventoryDecision::Tick EvaluationResult HasAction=%s ActionTag=%s Score=%.3f Desire=%.3f"),
+		TEXT("FSTE_UpdateInventoryDecision::Tick EvaluationResult HasAction=%s ActionTag=%s Score=%d Desire=%d"),
 		EvaluationInventoryDecisionResult.bHasAction ? TEXT("true") : TEXT("false"),
 		*EvaluationInventoryDecisionResult.ActionTag.ToString(),
 		EvaluationInventoryDecisionResult.Score,

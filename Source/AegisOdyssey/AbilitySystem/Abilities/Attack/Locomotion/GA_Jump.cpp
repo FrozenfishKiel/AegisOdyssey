@@ -2,6 +2,7 @@
 
 
 #include "GA_Jump.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "Abilities/Tasks/AbilityTask_WaitMovementModeChange.h"
@@ -12,6 +13,7 @@
 UGA_Jump::UGA_Jump(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	
 }
 

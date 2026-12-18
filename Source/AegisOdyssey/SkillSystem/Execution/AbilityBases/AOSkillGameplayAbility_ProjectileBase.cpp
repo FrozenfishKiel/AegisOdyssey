@@ -3,6 +3,7 @@
 #include "AOSkillGameplayAbility_ProjectileBase.h"
 
 #include "AegisOdyssey/SkillSystem/Execution/Definitions/AOSkillExecutionDefinition_Projectile.h"
+#include "CollisionShape.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
@@ -31,6 +32,7 @@ TSubclassOf<AActor> UAOSkillGameplayAbility_ProjectileBase::GetProjectileActorCl
 
 bool UAOSkillGameplayAbility_ProjectileBase::ResolveProjectileSpawnTransform(FTransform& OutSpawnTransform) const
 {
+	// 定义或施法者缺失时停止生成，避免沿用默认变换把投射体放到世界原点。
 	const UAOSkillProjectileExecutionDefinition* ExecutionDefinition = GetProjectileExecutionDefinition();
 	AActor* AvatarActor = GetAvatarActorFromActorInfo();
 	if (!ExecutionDefinition || !AvatarActor)
@@ -65,12 +67,11 @@ bool UAOSkillGameplayAbility_ProjectileBase::ResolveProjectileSpawnTransform(FTr
 	const FTransform OffsetTransform(OriginConfig.RotationOffset, OriginConfig.LocationOffset);
 	OutSpawnTransform = OffsetTransform * BaseTransform;
 
+	// 按配置决定是否修正朝向。没有控制器时用角色朝向，有控制器时先读控制朝向。
 	if (ExecutionDefinition->bUseAvatarFacing)
 	{
 		FRotator SpawnRotation = AvatarActor->GetActorRotation();
 
-		// 对玩家控制的角色，优先按摄像机/控制器当前朝向来算发射方向。
-		// 这样以后上准星时，火球会自然朝屏幕中心线方向飞，而不是只沿角色身体朝向飞。
 		if (const APawn* Pawn = Cast<APawn>(AvatarActor))
 		{
 			if (const AController* Controller = Pawn->GetController())
@@ -84,12 +85,35 @@ bool UAOSkillGameplayAbility_ProjectileBase::ResolveProjectileSpawnTransform(FTr
 					PlayerController->GetPlayerViewPoint(ViewStart, ViewRotation);
 
 					const FVector ViewDirection = ViewRotation.Vector();
+					FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(ProjectileAimTrace), false, AvatarActor);
+					FHitResult HitResult;
+					if (ExecutionDefinition->bSpawnOnPlayerAimRay)
+					{
+						// 在准心射线上取施法者深度。深度最小为零，避免生成点落到镜头后方。
+						const double AvatarDepth = FMath::Max(0.0, FVector::DotProduct(AvatarActor->GetActorLocation() - ViewStart, ViewDirection));
+						FVector AimSpawnLocation = ViewStart + ViewDirection * AvatarDepth;
+
+						// 按投射体半径检查镜头到生成点的遮挡。施法者挂载的装备和表现件也属于自身。
+						TArray<AActor*> AttachedActors;
+						AvatarActor->GetAttachedActors(AttachedActors, true, true);
+						TraceParams.AddIgnoredActors(AttachedActors);
+						const float Radius = FMath::Max(1.0f, ExecutionDefinition->CollisionRadius.GetValueAtLevel(GetAbilityLevel()));
+						if (GetWorld()->SweepSingleByChannel(HitResult, ViewStart, AimSpawnLocation, FQuat::Identity,
+							ECC_Visibility, FCollisionShape::MakeSphere(Radius), TraceParams))
+						{
+							// 使用球心所在的命中位置。若镜头起点已与物体相交，球心可能仍在起点。
+							AimSpawnLocation = HitResult.Location;
+						}
+
+						OutSpawnTransform = FTransform(ViewRotation, AimSpawnLocation);
+						return true;
+					}
+
+					// 常规模式从已解析的生成点出发，朝向对准玩家视线的命中点，没命中就取射线末端。
 					const FVector TraceStart = OutSpawnTransform.GetLocation();
 					const float TraceRange = 100000.0f;
 					FVector ViewEnd = ViewStart + (ViewDirection * TraceRange);
 
-					FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(FireballAimTrace), false, AvatarActor);
-					FHitResult HitResult;
 					if (GetWorld()->LineTraceSingleByChannel(HitResult, ViewStart, ViewEnd, ECC_Visibility, TraceParams) && HitResult.bBlockingHit)
 					{
 						ViewEnd = HitResult.Location;
@@ -104,6 +128,7 @@ bool UAOSkillGameplayAbility_ProjectileBase::ResolveProjectileSpawnTransform(FTr
 			}
 		}
 
+		// 配置的旋转偏移只作用于原始生成点模式，准心射线模式的方向直接来自镜头。
 		SpawnRotation += OriginConfig.RotationOffset;
 		OutSpawnTransform.SetRotation(SpawnRotation.Quaternion());
 	}

@@ -206,3 +206,40 @@ aliases:
 9. `Nodes`
 
 因此后续继续加 `Rock / Bush / Ore` 时，正确方向是继续扩 `Nodes/`，而不是回到技术类型平铺。
+
+## 12. 挥镐下砸与近战命中验收
+
+**状态**　2026-12-17，以下是验收步骤与预期结果。实际覆盖范围以各次运行记录为准。
+
+### 阅读导航和起点
+
+1. 在内容浏览器打开 `/Game/Games/Animations/Characters/Harvest/AM_MinePick_Strike`。记下“采集判定”轨的起止时刻，从正前方逐帧看胸口、双手、镐柄和工作端，再从侧面看下挥和回收。若只有最后落底的一刻能接触目标，先检查开窗时刻。
+2. 打开 `/Game/Games/Items/Tools/Pickaxe/` 下的 `BP_SimplePickaxe_Definition` 和 `BP_ReinforcedPickaxe_Definition`。核对工具片段的判定插槽、扫掠半径和装备能力集里的命中效果。沿 [采集任务](../../../Source/AegisOdyssey/Harvest/Abilities/GA_Harvest.cpp) 的 `UAT_WaitHarvestHit::Activate`、`SampleHitsAfterActorTick` 读到 [近战轨迹](../../../Source/AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/AOMeleeWeaponTrace.cpp) 的 `FAOMeleeWeaponTrace::BuildSweeps`。
+3. 打开 `/Game/Levels/TestMap`，启动单人 PIE。控制台逐条执行 `GiveItem 14 1`、`GiveItem 15 1`、`GiveItem 11 1`，分别获得简易镐、加固镐和斧头。按快捷栏对应数字键，确认角色手里确实换成所选工具。
+4. 各组重开 PIE，记录目标名称、初始进度或生命值、蒙太奇位置、命中路径和结算结果。输出日志筛选 `UGA_Harvest::ExecuteHarvestHit` 和 `[CombatTrace]`。需要区分直接命中与帧间命中时，在权威端的 `SampleHitsAfterActorTick` 查看本帧扫掠路径和已命中目标。仅看到动画或特效不能证明结算。
+
+### 12.1 下挥全程、帧间补扫与边界
+
+1. 正对初始铁矿 `StarterMine.IronOre_A`，左键挥一次。记录首次接触时的镐头位置和进度。用另一把镐在未采过的 `StarterMine.IronOre_B` 重复。
+2. 在 PIE 按 F8 脱离角色，选中测试世界里的铁矿，分别调整碰撞体的高度、宽度和前后位置。每次只留一个目标，按 F8 返回角色再挥镐。用碰撞视图确认高矿在下挥途中接触、矮矿到低位才接触。两者均应在首次有效接触时扣一次进度。将目标横移到整段扫掠半径外再试，进度应不变。结束 PIE 丢弃临时布置。
+3. 记下原 `t.MaxFPS`，临时执行 `t.MaxFPS 30`。将小矿放在下挥最快的相邻两帧之间，确认两帧的实体段都没碰到，只有补扫路径碰到。预期仍扣一次。若实体段已经命中，调整小矿后再测。恢复原限帧值。
+4. 分别让目标只在上抡、收镐时进入轨迹。窗外应无扣量。再对空挥一次，下一挥转向矿石，应能正常采集，开窗首帧不应连到上次收势位置。
+
+**关联代码**　[UAOHarvestWindow 的 NotifyBegin、NotifyEnd](../../../Source/AegisOdyssey/Animation/NotifyState/AOHarvestWindow.cpp) 定位开关窗。[BuildSweeps](../../../Source/AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/AOMeleeWeaponTrace.cpp) 的第一条是当帧实体段，后续是帧间补扫。[ResolveHarvestTargetFromHitContext](../../../Source/AegisOdyssey/Harvest/Abilities/GA_Harvest.cpp) 用于查工具是否碰到可采目标。
+
+### 12.2 同窗去重、松手与中断
+
+1. 让同一铁矿连续多帧留在镐头范围内。初始进度为 60 时，简易镐首击应剩 50，加固镐首击应剩 45。松手等待 2.35 秒，进度应保持。重按至采尽，分别共需 6 击和 4 击。继续按住不能重复发奖。
+2. 将两处未耗尽铁矿临时放在同一挥先后经过的高低位置，确认各自有一条未受遮挡的命中路径。同一窗口应对每个节点各结算一次。将先接触的矿预先采到仅余一击，复测耗尽后能否继续命中第二处。
+3. 重新开局，在起手后约 0.1 秒松开左键。核实松手已生效，当前动作应只完成一挥。另测受击打断和切换到斧头，先确认蒙太奇确实中断或装备实例已更换，再检查旧镐没有继续结算。重新装备镐并挥击，应恢复正常。
+4. 用镐敲树、斧头砸矿，确认对应节点进度均不变。再用斧头砍树，检查树进度与木材入包。把背包装到无法完整接收末击奖励，采尽应失败且进度保留，腾空后重挥应可完成。
+
+**关联代码**　[UAT_WaitHarvestHit 的 SampleHitsAfterActorTick、OnDestroy 和 UGA_Harvest 的 ExecuteHarvestHit](../../../Source/AegisOdyssey/Harvest/Abilities/GA_Harvest.cpp) 核对去重、卸装和奖励提交。[ResolveHarvestRequest](../../../Source/AegisOdyssey/Harvest/System/AOHarvestResolver.cpp) 核对工具响应，[ApplyHarvestResultWithContext](../../../Source/AegisOdyssey/Harvest/Core/AOHarvestableComponent.cpp) 核对实际扣量。
+
+### 12.3 镐击中角色
+
+1. 从 TestMap 初始状态开始，记录敌人巡逻、持物和目标。只操作玩家接近，观察敌人自行选中玩家、选择装备并执行攻击。保留敌人的实际选择，不提前给敌人指定目标或装备。
+2. 分别用两把镐对正前方无防御的敌人挥击。按来源、目标和窗口核对战斗结算及生命变化。即使身体连续多帧被扫到，同一角色同一窗口也只处理一次。下一挥仍能命中。让敌人移出轨迹再挥，生命应保持。
+3. 在独立测试局让两个敌人先后进入同一挥的有效路径，检查各自仅收到一次接触。另测格挡和翻滚，按战斗日志核对防御结果。只扫到翻滚留下的原点不能扣生命。最后切回常规武器复测轻击和重击。
+
+**关联代码**　[CollectCombatHits](../../../Source/AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/AOMeleeWeaponTrace.cpp) 检查角色和翻滚原点。[UAOCharacterCombatManagerComponent::ApplyDamageToTarget](../../../Source/AegisOdyssey/Character/AOCharacterCombatManagerComponent.cpp) 检查敌我、防御和命中效果。[UExecCal_Damage::Execute_Implementation](../../../Source/AegisOdyssey/ExecCal/ExecCal_Damage.cpp) 检查实际伤害。

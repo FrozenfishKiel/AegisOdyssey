@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Components/PawnComponent.h"
+#include "Components/GameFrameworkComponent.h"
 #include "AegisOdyssey/Crafting/Data/AOCraftingObservationTypes.h"
 #include "AegisOdyssey/Crafting/Data/AOCraftingRecipeTypes.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Combat/AOCombatAttributeSet.h"
@@ -9,6 +9,8 @@
 #include "AOCraftingComponent.generated.h"
 
 class AAOItem;
+class AAOWorkbench;
+class UAOInventoryItemInstance;
 class UAOInventoryComponent;
 class UAOInventoryItemDefinition;
 class UDataTable;
@@ -21,7 +23,11 @@ UENUM(BlueprintType)
 enum class EAOCraftingQueueEntryState : uint8
 {
 	Queued,
-	Active
+	Active,
+	// 等待操作者接续，保留当前一件已做完的部分。
+	Paused,
+	// 成品无法入库，等待容量变化后重试。
+	OutputFull
 };
 
 /**
@@ -41,7 +47,7 @@ struct FAOCraftingQueueEntry
 	UPROPERTY(BlueprintReadOnly, Category = "Crafting")
 	FName RecipeRowName = NAME_None;
 
-	/** 当前是等待中还是正在制作。 */
+	/** 本批订单的推进状态，服务端在开工、中断和恢复时写入，观察者据此显示进度。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Crafting")
 	EAOCraftingQueueEntryState State = EAOCraftingQueueEntryState::Queued;
 
@@ -68,6 +74,15 @@ struct FAOCraftingQueueEntry
 	/** 每次完成时实际发放的产物模板，批量制作会重复使用。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Crafting")
 	TArray<FAOCraftingResolvedItemEntry> OutputEntries;
+
+
+	// 本件已经完成的工作比例。暂停时保存，换人后仅用剩余部分计算新计时。
+	UPROPERTY()
+	float SavedProgress = 0.f;
+
+	// 下单时选中的表，角色关闭菜单或离开时仍用于复核接手资格。
+	UPROPERTY()
+	TObjectPtr<const UDataTable> SourceRecipeTable = nullptr;
 };
 
 /** 单次整批扣料计划中的一条槽位扣料记录。 */
@@ -98,7 +113,7 @@ struct FAOCraftingMaterialConsumePlanEntry
  * 负责处理制作请求、材料扣除、队列推进、产物发放，以及向 UI 暴露观察快照。
  */
 UCLASS(Blueprintable, meta = (BlueprintSpawnableComponent))
-class AEGISODYSSEY_API UAOCraftingComponent : public UPawnComponent
+class AEGISODYSSEY_API UAOCraftingComponent : public UGameFrameworkComponent
 {
 	GENERATED_BODY()
 
@@ -106,6 +121,31 @@ public:
 	DECLARE_MULTICAST_DELEGATE(FOnCraftingObservationChanged);
 
 	UAOCraftingComponent(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+
+	// 向角色授予指定工艺。仅服务端接受授予，重复学习不会重复触发。
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Crafting")
+	bool LearnRecipe(FName Knowledge);
+
+	// 判断本人能否按给定配方操作，开工与换人时使用同一标准。
+	bool KnowsRecipe(const FAOCraftingRecipeRow& Row) const;
+
+	// 从角色或设施转出指定格。客户端只发送请求，服务端和 AI 复用同一入口。
+	UFUNCTION(BlueprintCallable, Category="Crafting")
+	bool RequestStationTransfer(AAOWorkbench* Station, UAOInventoryComponent* Source, int32 SlotIndex);
+
+	// 当前可浏览的设施。玩家从会话取目标，AI 从最近一次正式使用的设施取目标。
+	AAOWorkbench* GetCurrentWorkbench() const;
+	// 为 AI 记录设施弱引用。再次使用时复核可达性，离开后恢复随身配方。
+	void SetAIWorkbench(AAOWorkbench* Station);
+	// 角色正在操作的手工台。服务端据此阻止一人同时占用两台，角色中断时通知该台暂停。
+	TWeakObjectPtr<AAOWorkbench> WorkingAt;
+
+	// 判断指定角色是否掌握这条已付款的队首配方。
+	bool CanContinue(const APawn* Pawn) const;
+	// 未交付的工作量留在本组件，停止当前计时但保留整笔订单。
+	void PauseProduction();
+	// 接手、入队或成品区腾出空间时，重新检查队首能否开工或交付。
+	void RefreshActiveCraftingTimer();
 
 	/** 兼容旧入口的“制作一个”请求。 */
 	UFUNCTION(BlueprintCallable, Category = "Crafting")
@@ -123,11 +163,11 @@ public:
 	 * 这里的数量语义已经是“批量队列项”，不是单件成品数量。
 	 */
 	UFUNCTION(BlueprintPure, Category = "Crafting")
-	const TArray<FAOCraftingQueueEntry>& GetCraftingQueue() const { return CraftingQueue; }
+	const TArray<FAOCraftingQueueEntry>& GetCraftingQueue() const;
 
 	/** 返回队列 UI 需要显示的固定槽位数。 */
 	UFUNCTION(BlueprintPure, Category = "Crafting")
-	int32 GetMaxQueueSize() const { return MaxQueueSize; }
+	int32 GetMaxQueueSize() const;
 
 	/**
 	 * 取出或创建当前制造源持有的右键菜单主 ViewModel。
@@ -152,7 +192,7 @@ public:
 	TArray<FAOCraftingQueueEntryViewData> BuildQueueViewData() const;
 
 	/**
-	 * 处理角色死亡等运行时中断。
+	 * 清理本组件的计时与订单。角色中断另行通知手工台暂停。
 	 * 当前设计下不会返还已经预扣的材料。
 	 */
 	void HandleOwnerRuntimeInterrupted();
@@ -167,34 +207,26 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** 注册复制字段。 */
 	virtual void GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
-	/** 组件注册时初始化库存观察源。 */
+	/** 按所有者选择队列复制范围，并为角色注册能力系统就绪回调。 */
 	virtual void OnRegister() override;
 
 	/** CraftingQueue 复制到客户端后的同步入口。 */
 	UFUNCTION()
 	void OnRep_CraftingQueue();
 
-	/** 旧的单次制作 RPC，保留给历史调用链。 */
+	// 把选中设施与来源一并发送，避免关闭菜单后的迟到请求落入同名配方。
 	UFUNCTION(Server, Reliable)
-	void ServerRequestEnqueueRecipe(FName RecipeRowName);
+	void ServerRequestCraftRecipe(FName RecipeRowName, EAOCraftingRequestType RequestType, AAOWorkbench* Station, bool bAtStation);
 
-	/** 统一制作请求的服务端 RPC。 */
+	// 服务器复查会话、源格与原实例，防止连续请求误取补进来的物品。
 	UFUNCTION(Server, Reliable)
-	void ServerRequestCraftRecipe(FName RecipeRowName, EAOCraftingRequestType RequestType);
+	void ServerStationTransfer(AAOWorkbench* Station, UAOInventoryComponent* Source, int32 SlotIndex, UAOInventoryItemInstance* Expected);
 
 	/** 服务端将最近一次请求结果同步给本地玩家 UI。 */
 	UFUNCTION(Client, Reliable)
 	void ClientNotifyCraftRequestResult(const FAOCraftingRequestResult& RequestResult);
 
 private:
-	/** 配方运行期解析结果。 */
-	struct FResolvedCraftingRecipeRuntimeData
-	{
-		const FAOCraftingRecipeRow* RecipeRow = nullptr;
-		TArray<FAOCraftingResolvedItemEntry> ResolvedOutputs;
-		float ResolvedDurationSeconds = 0.0f;
-	};
-
 	/** 扣料预演时记录的单槽位剩余数量快照。 */
 	struct FInventorySlotSnapshot
 	{
@@ -205,12 +237,12 @@ private:
 
 	/** 服务端权威受理制作请求的主入口。 */
 	FAOCraftingRequestResult TryRequestCraftRecipeOnAuthority(FName RecipeRowName, EAOCraftingRequestType RequestType);
-	/** 历史单次制作入口的服务端实现。 */
-	bool TryEnqueueRecipeOnAuthority(FName RecipeRowName);
-	/** 判断配方是否已对拥有者解锁。 */
-	bool IsRecipeUnlockedForOwner(FName RecipeRowName) const;
-	/** 解析配方运行期用到的产物与时长数据。 */
-	bool ResolveRecipeRuntimeData(FName RecipeRowName, FResolvedCraftingRecipeRuntimeData& OutRuntimeData) const;
+	// 只有查询或提交订单时切换队列，已经运行的计时器始终属于实际拥有者。
+	UAOCraftingComponent* GetOrderOwner() const;
+	// 在原库存的批量预检中合并未交付数量，拒绝占用同一份成品空间的订单。
+	bool HasOutputSpace(const TArray<FAOCraftingResolvedItemEntry>& Outputs, int32 Count, bool bIncludePending) const;
+	// 预览和下单共用当前制造表已查到的配方行，任一产物未登记则拒绝整批。
+	bool ResolveRecipeOutputs(const FAOCraftingRecipeRow& RecipeRow, TArray<FAOCraftingResolvedItemEntry>& OutOutputs) const;
 	/** 将产物条目转换成库存接收批次。 */
 	bool BuildOutputReceiveBatch(const TArray<FAOCraftingResolvedItemEntry>& OutputEntries, FAOInventoryReceiveBatch& OutReceiveBatch) const;
 
@@ -222,11 +254,12 @@ private:
 	/** 执行扣料计划，并返回已成功执行的计划条数。 */
 	bool ExecuteMaterialConsumePlan(const TArray<FAOCraftingMaterialConsumePlanEntry>& ConsumePlan, int32& OutConsumedPlanCount);
 	/** 当扣料中途失败时回滚已执行部分。 */
+	// 按扣料计划逆序还原已经扣掉的材料，供容量或槽位在制作提交前改变时恢复原库存。
 	void RollbackMaterialConsumePlan(const TArray<FAOCraftingMaterialConsumePlanEntry>& ConsumePlan, int32 ConsumedPlanCount);
 	/** 统计当前所有观察库存里某个 ItemId 可用的材料总数。 */
 	int32 CountAvailableMaterialByItemId(int32 ItemId) const;
 
-	/** 计算某个配方在当前材料条件下最多还能做多少个。 */
+	/** 返回本次请求的批次上限。由设施提供全部原料时，一次请求只排一个生产周期。 */
 	int32 CountMaxCraftableCount(const FAOCraftingRecipeRow& RecipeRow) const;
 
 	/** 按请求类型把理论请求数裁剪成这次实际能做的数量。 */
@@ -252,32 +285,22 @@ private:
 	UAOInventoryItemDefinition* ResolvePrimaryOutputDefinition(const FAOCraftingRecipeRow* RecipeRow) const;
 	/** 从已解析产物条目中解析主要产物定义。 */
 	UAOInventoryItemDefinition* ResolvePrimaryOutputDefinition(const TArray<FAOCraftingResolvedItemEntry>& OutputEntries) const;
-	/** 从配方表查找指定配方行。 */
+	/** 从当前制造来源查找配方。未选中或查找失败时返回 false 并清空输出。 */
 	bool FindRecipeRow(FName RecipeRowName, const FAOCraftingRecipeRow*& OutRecipeRow) const;
 
-	/** 当前没有 Active 项时，从队列头部启动下一条批量制造。 */
-	bool StartNextQueuedEntry();
-
-	/**
-	 * 处理当前单件制作完成。
-	 * 如果是批量队列，则每次只发放 1 次产物、剩余次数减 1，然后继续下一轮单件制作。
-	 */
+	// 每次交付一轮产物，成功才减少剩余次数。设施满格时保留完成进度等腾格，角色队列才尝试落地和重试。
 	void HandleActiveCraftingFinished();
-	/** 查找当前 Active 队列项索引。 */
-	int32 FindActiveCraftingEntryIndex() const;
 	/** 向 UI 广播制造观察数据变化。 */
 	void NotifyCraftingObservationChanged();
-	/** 按当前 Active 项刷新完成计时器。 */
-	void RefreshActiveCraftingTimer();
 	/** 解析配方的最终制作时长。 */
 	float ResolveCraftingDurationSeconds(const FAOCraftingRecipeRow& RecipeRow) const;
 	/** 解析拥有者提供的总制作速度加成。 */
 	float ResolveTotalCraftingSpeedBonus() const;
-	/** 库存装不下时将产物掉落到世界。 */
+	/** 角色队列的产物无法入包时尝试落地，设施队列不走此路径。 */
 	bool DropCraftingOutputsToWorld(const TArray<FAOCraftingResolvedItemEntry>& OutputEntries) const;
 	/** 更新最近一次制作请求结果缓存。 */
 	void UpdateLastCraftRequestResult(const FAOCraftingRequestResult& RequestResult);
-	/** 获取拥有者当前使用的制造配方表。 */
+	/** 获取当前配方表。设施已不可达时拒绝请求，避免误用同名随身配方。 */
 	const UDataTable* GetOwnerCraftingRecipeTable() const;
 	/** 解析拥有者的战斗属性集。 */
 	const UAOCombatAttributeSet* ResolveCombatAttributeSet() const;
@@ -288,7 +311,7 @@ private:
 	/** 响应拥有者生命归零，强制中断制造。 */
 	void HandleOwnerOutOfHealth(AActor* EffectInstigator, AActor* EffectCauser, const FGameplayEffectSpec* EffectSpec, float EffectMagnitude, float OldValue, float NewValue);
 
-	/** 按角色身上库存组件的注册顺序收集材料来源。 */
+	/** 设施只收集原料区，随身制造沿用角色可参与制造的库存。 */
 	void CollectOwnerInventoryComponentsInRegistrationOrder(TArray<UAOInventoryComponent*>& OutInventoryComponents) const;
 	/** 绑定当前材料来源的库存变化监听。 */
 	void BindObservedInventorySources();
@@ -298,7 +321,18 @@ private:
 	void HandleObservedInventoryChanged();
 
 private:
-	/** 复制给拥有者的制造队列权威数据。 */
+	// 角色已经掌握的工艺。服务端学习后同步给本人，设施只查询操作角色。
+	UPROPERTY(ReplicatedUsing=OnRep_RecipeKnowledge)
+	TArray<FName> RecipeKnowledge;
+	// 学习结果同步后重新计算配方可见性与操作资格。
+	UFUNCTION()
+	void OnRep_RecipeKnowledge();
+	// 无玩家会话的行为目标。只在服务端使用，弱引用不延长建筑生命周期。
+	TWeakObjectPtr<AAOWorkbench> AIWorkbench;
+	// 当前提交过程禁止库存同步回调再次进入交付，避免同一件产物重复入库。
+	bool bCommitting = false;
+
+	/** 角色的随身队列只同步给本人，设施公开自己的订单给相关客户端。 */
 	UPROPERTY(ReplicatedUsing = OnRep_CraftingQueue)
 	TArray<FAOCraftingQueueEntry> CraftingQueue;
 

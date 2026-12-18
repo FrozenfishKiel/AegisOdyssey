@@ -18,6 +18,9 @@ EStateTreeRunStatus FSTT_PlayHeavyAttack::EnterState(FStateTreeExecutionContext&
 	const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	// 状态可以重复进入。重新找当前武器和能力，避免沿用上一次连招的实例或句柄。
+	InstanceData.AbilitySpecHandle = FGameplayAbilitySpecHandle();
+	InstanceData.bActivated = false;
 
 	AAOCharacter* Character = Cast<AAOCharacter>(Context.GetOwner());
 	if (!Character)
@@ -25,9 +28,10 @@ EStateTreeRunStatus FSTT_PlayHeavyAttack::EnterState(FStateTreeExecutionContext&
 		return EStateTreeRunStatus::Failed;
 	}
 
-	if (UAOWeaponManagerComponent* WeaponManagerComponent = Character->FindComponentByClass<UAOWeaponManagerComponent>())
+	InstanceData.OwningWeaponInstance = UAOWeaponManagerComponent::FindEquippedWeapon(Character);
+	if (!InstanceData.OwningWeaponInstance || !InstanceData.Montage)
 	{
-		InstanceData.OwningWeaponInstance = Cast<UAOWeaponInstance>(WeaponManagerComponent->GetCurrentWeaponInstance());
+		return EStateTreeRunStatus::Failed;
 	}
 
 	InstanceData.AbilitySystemComponent = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(Character);
@@ -38,7 +42,7 @@ EStateTreeRunStatus FSTT_PlayHeavyAttack::EnterState(FStateTreeExecutionContext&
 
 	for (const FGameplayAbilitySpec& AbilitySpec : InstanceData.AbilitySystemComponent->GetActivatableAbilities())
 	{
-		if (AbilitySpec.Ability->GetAssetTags().HasTagExact(InstanceData.InputTag) && AbilitySpec.Ability && AbilitySpec.IsActive())
+		if (AbilitySpec.Ability && AbilitySpec.Ability->GetAssetTags().HasTagExact(InstanceData.InputTag) && AbilitySpec.IsActive())
 		{
 			InstanceData.AbilitySystemComponent->CancelAbilityHandle(AbilitySpec.Handle);
 		}
@@ -61,7 +65,7 @@ EStateTreeRunStatus FSTT_PlayHeavyAttack::EnterState(FStateTreeExecutionContext&
 
 	for (const FGameplayAbilitySpec& AbilitySpec : InstanceData.AbilitySystemComponent->GetActivatableAbilities())
 	{
-		if (AbilitySpec.Ability->GetAssetTags().HasTagExact(InstanceData.InputTag) && AbilitySpec.Ability && !AbilitySpec.IsActive())
+		if (AbilitySpec.Ability && AbilitySpec.Ability->GetAssetTags().HasTagExact(InstanceData.InputTag) && !AbilitySpec.IsActive())
 		{
 			InstanceData.AbilitySpecHandle = AbilitySpec.Handle;
 		}
@@ -75,7 +79,10 @@ EStateTreeRunStatus FSTT_PlayHeavyAttack::EnterState(FStateTreeExecutionContext&
 	InstanceData.bActivated = InstanceData.AbilitySystemComponent->InternalTryActivateAbility(
 		InstanceData.AbilitySpecHandle, FPredictionKey(), nullptr, nullptr, &EventData);
 
-	return EStateTreeRunStatus::Running;
+	// GAS 接受请求后，能力仍可能因动作数据失效而立即取消。只有仍在执行时才进入等待。
+	const FGameplayAbilitySpec* ActivatedSpec = InstanceData.AbilitySystemComponent->FindAbilitySpecFromHandle(InstanceData.AbilitySpecHandle);
+	return InstanceData.bActivated && ActivatedSpec && ActivatedSpec->IsActive()
+		? EStateTreeRunStatus::Running : EStateTreeRunStatus::Failed;
 }
 
 void FSTT_PlayHeavyAttack::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const

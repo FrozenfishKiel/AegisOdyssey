@@ -58,13 +58,17 @@ struct FAOAIInventoryDesireDefinition
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bRequireTarget = false;
 
-	// Base desire before runtime factors are added.
+	// 空手准备武器的候选。评估者只在当前没装备武器且物品栏有匹配道具时给它评分。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float BaseDesire = 0.0f;
+	bool bPrepareWeaponFromQuickBar = false;
 
-	// Desire recovered by time since this desired tag was last executed.
+	// 基础欲望分，库存评估器在这个整数分值上累加观察贡献。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float CadenceWeight = 0.0f;
+	int32 BaseDesire = 0;
+
+	// 节奏分上限，按距离上次执行的时间逐步获得。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	int32 CadenceWeight = 0;
 
 	// Time span used to normalize cadence recovery.
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", UIMin = "0.0"))
@@ -98,21 +102,15 @@ struct FAOAIInventoryDesireDefinition
 	UPROPERTY(EditAnywhere, Category = "Config")
 	TArray<FAOAIDecisionTagScoreFactor> TargetStateTagFactors;
 
-	// Cooldown after this desired tag has been executed.
-	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", UIMin = "0.0"))
-	float CooldownSeconds = 0.0f;
 
-	// Score multiplier while this desired tag is still cooling down.
-	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", UIMin = "0.0"))
-	float CooldownPenaltyMultiplier = 1.0f;
 
-	// Repeated execution penalty for the same desired tag.
+	// 短期记忆中每次执行同一物品意图的扣分。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float RepeatPenalty = 0.0f;
+	int32 RepeatPenalty = 0;
 
-	// Bonus when switching away from the previously executed desired tag.
+	// 从上次执行的库存意图切换到本意图时加上的分值。
 	UPROPERTY(EditAnywhere, Category = "Config")
-	float SwitchBonus = 0.0f;
+	int32 SwitchBonus = 0;
 };
 
 USTRUCT(BlueprintType)
@@ -120,13 +118,13 @@ struct FAOAIInventoryDecisionRuntimeState
 {
 	GENERATED_BODY()
 
-	// Desire calculated for this tag in the current frame.
+	// 本轮库存意图的整数欲望，由库存评估器写入。
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
-	float Desire = 0.0f;
+	int32 Desire = 0;
 
-	// Final score calculated for this tag in the current frame.
+	// 本轮用于库存候选选优的非负整数分。
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
-	float Score = 0.0f;
+	int32 Score = 0;
 
 	// Last time this tag was formally executed.
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
@@ -146,13 +144,13 @@ struct FAOAIInventoryDecisionResult
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
 	FGameplayTag ActionTag;
 
-	// Desire snapshot for debugging and tuning.
+	// 提交时的整数欲望快照，供调试查看。
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
-	float Desire = 0.0f;
+	int32 Desire = 0;
 
-	// Score snapshot for debugging and tuning.
+	// 提交时的整数选优分数，供调试查看。
 	UPROPERTY(VisibleAnywhere, Category = "Runtime")
-	float Score = 0.0f;
+	int32 Score = 0;
 };
 
 USTRUCT(BlueprintType)

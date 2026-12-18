@@ -367,21 +367,10 @@ FText UAOCraftingRecipeListEntryWidget::BuildDurationText() const
 
 FText UAOCraftingRecipeListEntryWidget::BuildStateText() const
 {
-	switch (EntryData.BlockReason)
-	{
-	case EAOCraftingRecipeBlockReason::None:
-		return FText::FromString(TEXT("可制作"));
-	case EAOCraftingRecipeBlockReason::InvalidRecipe:
-		return FText::FromString(TEXT("配方无效"));
-	case EAOCraftingRecipeBlockReason::Locked:
-		return FText::FromString(TEXT("尚未解锁"));
-	case EAOCraftingRecipeBlockReason::MissingMaterials:
-		return FText::FromString(TEXT("材料不足"));
-	case EAOCraftingRecipeBlockReason::QueueFull:
-		return FText::FromString(TEXT("制造队列已满"));
-	default:
-		return FText::GetEmpty();
-	}
+	// 可制作时保留列表状态，其余情况与详情共用同一组禁用原因，界面尚未就绪时留空。
+	if (EntryData.BlockReason == EAOCraftingRecipeBlockReason::None) return FText::FromString(TEXT("可制作"));
+	const auto* Crafting = UAOCombatFeedbackBlueprintLibrary::GetCraftingViewModel(this);
+	return Crafting ? Crafting->GetRecipeBlockReasonText(EntryData.BlockReason) : FText::GetEmpty();
 }
 
 FText UAOCraftingRecipeListEntryWidget::BuildMaterialCountText() const
@@ -409,10 +398,15 @@ FText UAOCraftingRecipeListEntryWidget::BuildQueueCountText() const
 
 FText UAOCraftingRecipeListEntryWidget::BuildQueueStatusText() const
 {
+	// 已支付的队首可能在等操作者或等取货，玩家需要知道哪一个条件还缺失。
 	switch (QueueEntryData.State)
 	{
 	case EAOCraftingQueueEntryViewState::Active:
 		return FText::FromString(TEXT("制作中"));
+	case EAOCraftingQueueEntryViewState::Paused:
+		return FText::FromString(TEXT("已暂停"));
+	case EAOCraftingQueueEntryViewState::OutputFull:
+		return FText::FromString(TEXT("成品区已满"));
 	case EAOCraftingQueueEntryViewState::Queued:
 		return FText::FromString(TEXT("等待中"));
 	default:
@@ -441,6 +435,7 @@ const UAOInventoryItemDefinition* UAOCraftingRecipeListEntryWidget::ResolveHover
 
 void UAOCraftingRecipeListEntryWidget::ShowHoverTooltip(const FGeometry& InGeometry)
 {
+	// 当前行没有物品时只撤回自己的卡片。材料、产物和队列行只展示物品信息。
 	UMVVM_ItemHoverTooltip* TooltipViewModel = UAOCombatFeedbackBlueprintLibrary::GetItemHoverTooltipViewModel(this);
 	if (TooltipViewModel == nullptr)
 	{
@@ -454,9 +449,10 @@ void UAOCraftingRecipeListEntryWidget::ShowHoverTooltip(const FGeometry& InGeome
 		return;
 	}
 
-	// 当前方案与库存格子保持一致：进入时取一次条目附近的位置，显示后不跟随鼠标。
+	// 只有配方行会响应右键，且需有列表接收请求。进入时取一次位置，不跟随鼠标移动。
+	const bool bHasActions = DisplayMode == EAOCraftingRecipeListEntryDisplayMode::Recipe && OnContextRequested.IsBound();
 	const FVector2D ScreenSpacePosition = InGeometry.LocalToAbsolute(InGeometry.GetLocalSize() * 0.5f);
-	TooltipViewModel->ShowTooltip(ItemDefinition, ScreenSpacePosition, this);
+	TooltipViewModel->ShowTooltip(ItemDefinition, ScreenSpacePosition, this, bHasActions, InGeometry.GetLocalSize().X);
 }
 
 void UAOCraftingRecipeListEntryWidget::HideHoverTooltip()
@@ -709,6 +705,7 @@ bool UAOCraftingRecipeListWidget::ResolveRecipeContextVisuals(
 
 void UAOCraftingRecipeListWidget::HandleRecipeEntryContextRequested(FName InRecipeRowName, FVector2D ScreenSpacePosition)
 {
+	// 先选中本行并核对详情，再由制造组件提供菜单快照。准备失败时保留悬停卡，成功后交给共用菜单。
 	SelectRecipe(InRecipeRowName);
 
 	UMVVM_Crafting* CraftingViewModel = GetCraftingViewModel();
@@ -766,13 +763,5 @@ void UAOCraftingRecipeListWidget::HandleRecipeEntryContextRequested(FName InReci
 		ScreenSpacePosition,
 		MenuActions);
 
-	ActiveContextMenuWidget->SetContextMenuViewModel(ContextMenuViewModel);
-	ActiveContextMenuWidget->InitializeForInventorySlot();
-
-	if (!ActiveContextMenuWidget->IsInViewport())
-	{
-		ActiveContextMenuWidget->AddToViewport(1000);
-	}
-
-	ActiveContextMenuWidget->SetKeyboardFocus();
+	ActiveContextMenuWidget->OpenMenu(ContextMenuViewModel);
 }

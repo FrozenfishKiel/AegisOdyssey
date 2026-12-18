@@ -2,6 +2,8 @@
 
 
 #include "AOCombatAttributeSet.h"
+#include "AegisOdyssey/AbilitySystem/Abilities/Attack/Combat/GA_DurationRecovery.h"
+#include "AegisOdyssey/AbilitySystem/Attributes/Core/AOSurvivalAttributeSet.h"
 
 #include "AbilitySystemComponent.h"
 #include "GameplayEffectExtension.h"
@@ -16,6 +18,19 @@
 UAOCombatAttributeSet::UAOCombatAttributeSet()
 {
 	
+}
+
+// 先读本击前的余额，支出最多到零。通过 GAS 更新属性后回读差值，余额用尽时不再写入。
+float UAOCombatAttributeSet::SpendAvailable(UAbilitySystemComponent& ASC, const FGameplayAttribute& Resource, float Cost)
+{
+	const float Before = ASC.GetNumericAttribute(Resource);
+	const float Amount = FMath::Min(Cost, Before);
+	if (Amount <= 0.0f)
+	{
+		return 0.0f;
+	}
+	ASC.ApplyModToAttribute(Resource, EGameplayModOp::Additive, -Amount);
+	return Before - ASC.GetNumericAttribute(Resource);
 }
 
 void UAOCombatAttributeSet::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
@@ -37,15 +52,33 @@ void UAOCombatAttributeSet::GetLifetimeReplicatedProps(TArray<class FLifetimePro
 
 }
 
+// 先辨认常驻自然恢复来源：体力增量沿用饥渴倍率，韧性正增量在等待期内拒绝执行。
+// 其他效果仍按原增量结算并限制到资源上下界，最后交给父类处理效果的其余规则。
 bool UAOCombatAttributeSet::PreGameplayEffectExecute(struct FGameplayEffectModCallbackData& Data)
 {
+	const UGA_DurationRecovery* Recovery = Cast<UGA_DurationRecovery>(Data.EffectSpec.GetContext().GetSourceObject());
+	const bool bNaturalRecovery = Recovery && Recovery->GetActivationPolicy() == EAOAbilityActivationPolicy::OnSpawn;
+	// OnSpawn 的持续恢复能力对应自然恢复。冲刺成本、消耗品及其他体力变化仍用原始结算量。
 	if (Data.EvaluatedData.Attribute == GetVigorBonusAttribute())
 	{
-		const float OldVigor = GetVigor();
-		SetVigor(FMath::Clamp(OldVigor + Data.EvaluatedData.Magnitude , 0.f, GetMaxVigor()));
+		float Change = Data.EvaluatedData.Magnitude;
+		if (Change > 0.f && bNaturalRecovery)
+		{
+			if (const UAOSurvivalAttributeSet* Survival = Data.Target.GetSet<UAOSurvivalAttributeSet>())
+			{
+				Change *= Survival->GetNaturalVigorRecoveryMultiplier();
+			}
+		}
+		SetVigor(FMath::Clamp(GetVigor() + Change, 0.f, GetMaxVigor()));
 	}
 	if (Data.EvaluatedData.Attribute == GetStaminaBonusAttribute())
 	{
+		const UWorld* World = GetWorld();
+		if (bNaturalRecovery && Data.EvaluatedData.Magnitude > 0.0f
+			&& World && World->GetTimeSeconds() < StaminaRecoveryAllowedTime)
+		{
+			return false;
+		}
 		const float OldStamina = GetStamina();
 		SetStamina(FMath::Clamp(OldStamina + Data.EvaluatedData.Magnitude , 0.f, GetMaxStamina()));
 	}
@@ -92,7 +125,6 @@ void UAOCombatAttributeSet::PreAttributeChange(const FGameplayAttribute& Attribu
 	Super::PreAttributeChange(Attribute, NewValue);
 	if (Attribute == GetVigorAttribute())
 	{
-		///UE_LOG(LogAegisOdysseyAttributeSet, Warning, TEXT("PreAttributeChange - Vigor: OldValue=%f, NewValue=%f, MaxVigor=%f"), GetVigor(), NewValue, GetMaxVigor());
 		NewValue = FMath::Clamp(NewValue , 0.f , GetMaxVigor());
 	}
 	else if (Attribute == GetMaxVigorAttribute())
@@ -113,25 +145,35 @@ void UAOCombatAttributeSet::PreAttributeChange(const FGameplayAttribute& Attribu
 	}
 }
 
+// 父类完成属性回调后，只在韧性实际下降时重置期限；恢复、重复写入和体力变化不延长等待。
+// 所有伤害来源共用此回调，包括直接 GAS 扣除与效果结算；无世界的初始化阶段不建立计时。
+// 最终移速变化仍写回移动组件，不改变其原有合成路径。
 void UAOCombatAttributeSet::PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue)
 {
 	Super::PostAttributeChange(Attribute, OldValue, NewValue);
-	
-	
-	if (Attribute == GetMaxSpeedAttribute() || Attribute == GetSprintSpeedBonusAttribute())
+	if (Attribute == GetStaminaAttribute() && NewValue < OldValue)
 	{
-		if (AAOCharacter* AOCharacter = Cast<AAOCharacter>( GetOwningAbilitySystemComponent()->GetAvatarActor()))
+		if (const UWorld* World = GetWorld())
 		{
-			UCharacterMovementComponent* CharacterMovementComponent = AOCharacter->GetCharacterMovement();
-			if (CharacterMovementComponent)
-			{
-				float TotalSpeed = GetMaxSpeed();
-				CharacterMovementComponent->MaxWalkSpeed = TotalSpeed;
-				float NewMaxWalkSpeed = CharacterMovementComponent->MaxWalkSpeed;
-				UE_LOG(LogAegisOdysseyAttributeSet, Log, TEXT("UAOCombatAttributeSet::PostAttributeChange: MaxWalkSpeed  %.2f "), 
-					NewMaxWalkSpeed);
-			}
+			StaminaRecoveryAllowedTime = World->GetTimeSeconds() + FMath::Max(0.0f, StaminaRecoveryDelay);
 		}
+	}
+
+	// 冲刺和满载的原始输入均交给 MMC，移动组件只接收合成结果。
+	if (Attribute == GetMaxSpeedAttribute())
+	{
+		ApplyMaxSpeedToAvatar();
+	}
+}
+
+void UAOCombatAttributeSet::ApplyMaxSpeedToAvatar() const
+{
+	// ASC 已有 Avatar 才能写入实际移动组件，空指针常见于属性创建或换人阶段。
+	const UAbilitySystemComponent* ASC = GetOwningAbilitySystemComponent();
+	AAOCharacter* Character = ASC != nullptr ? Cast<AAOCharacter>(ASC->GetAvatarActor()) : nullptr;
+	if (Character != nullptr && Character->GetCharacterMovement() != nullptr)
+	{
+		Character->GetCharacterMovement()->MaxWalkSpeed = GetMaxSpeed();
 	}
 }
 
@@ -209,9 +251,11 @@ void UAOCombatAttributeSet::OnRep_Resistance(const FGameplayAttributeData& OldVa
 	OnResistanceChanged.Broadcast(nullptr, nullptr, nullptr, GetResistance() - OldValue.GetCurrentValue(), OldValue.GetCurrentValue(), GetResistance());
 }
 
-void UAOCombatAttributeSet::OnRep_MaxSpeed()
+void UAOCombatAttributeSet::OnRep_MaxSpeed(const FGameplayAttributeData& OldValue)
 {
-	UE_LOG(LogAegisOdysseyAttributeSet, Log, TEXT("UAOCombatAttributeSet::OnRep_MaxSpeed: MaxSpeed replicated to %.2f"), GetMaxSpeed());
+	// 先同步 GAS 聚合器，再把最终地面移速用于客户端移动预测。
+	GAMEPLAYATTRIBUTE_REPNOTIFY(ThisClass, MaxSpeed, OldValue);
+	ApplyMaxSpeedToAvatar();
 }
 
 void UAOCombatAttributeSet::OnRep_SprintSpeedBonus()

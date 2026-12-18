@@ -18,7 +18,7 @@ UAOBackPackComponent::UAOBackPackComponent(const FObjectInitializer& ObjectIniti
 	:Super(ObjectInitializer)
 {
 	SetIsReplicatedByDefault(true);
-	// 当前玩家链路里，背包是世界奖励进入角色库存时的主接收容器。
+	// 该优先级用于普通候选排序。统一入包先尝试角色快捷栏，快捷栏收不下整批时再按优先级选容器。
 	UnifiedInventoryIntakePriority = 100;
 }
 

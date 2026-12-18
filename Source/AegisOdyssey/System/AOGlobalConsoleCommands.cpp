@@ -1,6 +1,11 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "AegisOdyssey/AOLogChannels.h"
+#include "AegisOdyssey/GameModes/AOWorldSettings.h"
+#include "AegisOdyssey/Player/AAOAIPlayerBotController.h"
+#include "AegisOdyssey/Player/AOTeamComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "StateTree.h"
 #include "AegisOdyssey/StateTree/AI/Enemies/AOAILogicStateTreeComponentBase.h"
 #include "AegisOdyssey/UI/AOHUD.h"
 #include "AegisOdyssey/UI/AIDebug/AOAIDecisionDebugFileLogger.h"
@@ -32,6 +37,40 @@ namespace AOGlobalConsoleCommands
 
 		return false;
 	}
+
+#if !UE_BUILD_SHIPPING
+	// 单机复测只选择最近的、带敌人树的 NPC。工作配置来自关卡，招募不复制测试队员的工具。
+	static void TestRecruitment(const TArray<FString>& Args, UWorld* World)
+	{
+		bool bRecruit = false;
+		if (!World || !World->IsGameWorld() || World->GetNetMode() != NM_Standalone ||
+			Args.Num() != 1 || !ParseBoolArgument(Args[0], bRecruit)) return;
+		auto* PC = World->GetFirstPlayerController();
+		const auto* Settings = Cast<AAOWorldSettings>(World->GetWorldSettings());
+		if (!PC || !PC->GetPawn() || !Settings || Settings->StartingAllies.IsEmpty()) return;
+		auto* Team = PC->FindComponentByClass<UAOTeamComponent>();
+		if (!Team) return;
+		AAOAIPlayerBotController* Closest = nullptr;
+		double Best = TNumericLimits<double>::Max();
+		for (TActorIterator<AAOAIPlayerBotController> It(World); It; ++It)
+		{
+			APawn* Pawn = It->GetPawn();
+			if (!Pawn || !Pawn->FindComponentByClass<UAOAILogicStateTreeComponentBase>()) continue;
+			const double Distance = Pawn->GetSquaredDistanceTo(PC->GetPawn());
+			if (Distance < Best)
+			{
+				Best = Distance;
+				Closest = *It;
+			}
+		}
+		if (Closest) Closest->RequestTeamChange(bRecruit ? Team : nullptr, Settings->StartingAllies[0].WorkTree, FText::FromString(TEXT("巡逻员")));
+	}
+
+	// 开发对局的复现入口，只驱动服务器的正式切换流程。
+	static FAutoConsoleCommandWithWorldAndArgs TestRecruitmentCommand(
+		TEXT("AO.AI.Recruit"), TEXT("单机测试最近的敌人，1 征召，0 恢复敌对"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&TestRecruitment));
+#endif
 
 	// 全局切换当前世界中的 AI 决策 StateTree。
 	// 这里只处理 UAOAILogicStateTreeComponentBase，避免误伤战斗、移动等其他 StateTree 组件。

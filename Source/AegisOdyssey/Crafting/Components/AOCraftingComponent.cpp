@@ -1,4 +1,8 @@
 #include "AegisOdyssey/Crafting/Components/AOCraftingComponent.h"
+#include "AegisOdyssey/Crafting/AOWorkbench.h"
+#include "AegisOdyssey/Interaction/AOInteractionSessionComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "AegisOdyssey/Inventory/AOInventoryItemInstance.h"
 
 #include "AegisOdyssey/AbilitySystem/AOAbilitySystem.h"
 #include "AegisOdyssey/AbilitySystem/Attributes/Combat/AOCombatAttributeSet.h"
@@ -102,6 +106,72 @@ UAOCraftingComponent::UAOCraftingComponent(const FObjectInitializer& ObjectIniti
 	DroppedItemActorClass = AAOItem::StaticClass();
 }
 
+bool UAOCraftingComponent::LearnRecipe(FName Knowledge)
+{
+	// 工艺只属于实际学习的角色，预设配方不需要额外记录。重复授予不改变列表。
+	if (!HasAuthority() || !Cast<APawn>(GetOwner()) || Knowledge.IsNone() || RecipeKnowledge.Contains(Knowledge)) return false;
+	RecipeKnowledge.Add(Knowledge);
+	GetOwner()->ForceNetUpdate();
+	OnRep_RecipeKnowledge();
+	return true;
+}
+
+void UAOCraftingComponent::OnRep_RecipeKnowledge()
+{
+	// 观察者按当前设施重新算可用操作，不能把新知识直接追加到所有制造表。
+	NotifyCraftingObservationChanged();
+}
+
+bool UAOCraftingComponent::KnowsRecipe(const FAOCraftingRecipeRow& Row) const
+{
+	// 旧表未指定学习条件，保留原来的等级限制。接手同样查本人，不能借用下单人的知识。
+	const auto* Character = Cast<AAOCharacter>(GetOwner());
+	return (Character ? Character->GetCharacterLevel() : 1) >= Row.UnlockLevel &&
+		(Row.RequiredKnowledge.IsNone() || RecipeKnowledge.Contains(Row.RequiredKnowledge));
+}
+
+bool UAOCraftingComponent::RequestStationTransfer(AAOWorkbench* Station, UAOInventoryComponent* Source, int32 SlotIndex)
+{
+	// 角色与当前会话必须同时成立。客户端发送看到的实例，AI 直接进入同一服务端结算。
+	APawn* Pawn = Cast<APawn>(GetOwner());
+	if (!Pawn || !IsValid(Station) || Station != GetCurrentWorkbench() || !IsValid(Source)) return false;
+	const FAOInventoryEntry* Entry = Source->GetInventoryEntryAtSlot(SlotIndex);
+	if (!Entry || !Entry->Instance) return false;
+	if (HasAuthority()) return Station->TransferItem(Pawn, Source, SlotIndex);
+	ServerStationTransfer(Station, Source, SlotIndex, Entry->Instance);
+	return true;
+}
+
+void UAOCraftingComponent::ServerStationTransfer_Implementation(AAOWorkbench* Station, UAOInventoryComponent* Source,
+	int32 SlotIndex, UAOInventoryItemInstance* Expected)
+{
+	// 编辑器脚本有时在客户端本地调用 RPC 实现，必须在此终止，避免重新发送请求形成递归。
+	if (!HasAuthority()) return;
+	// 延迟到达时原物可能已取走。不得对新填入同一格的物品重放上次操作。
+	const FAOInventoryEntry* Entry = IsValid(Source) ? Source->GetInventoryEntryAtSlot(SlotIndex) : nullptr;
+	if (IsValid(Station) && Station == GetCurrentWorkbench() && IsValid(Expected) && Entry && Entry->Instance == Expected)
+		Station->TransferItem(Cast<APawn>(GetOwner()), Source, SlotIndex);
+}
+
+UAOCraftingComponent* UAOCraftingComponent::GetOrderOwner() const
+{
+	// 只在角色请求和浏览时选目标。设施自身和没有独立队列的旧入口保持本组件。
+	AAOWorkbench* Station = GetCurrentWorkbench();
+	return Station && Station->GetProduction() ? Station->GetProduction() : const_cast<UAOCraftingComponent*>(this);
+}
+
+const TArray<FAOCraftingQueueEntry>& UAOCraftingComponent::GetCraftingQueue() const
+{
+	// 返回唯一队列的引用，切换菜单不复制或迁移正在生产的任务。
+	return GetOrderOwner()->CraftingQueue;
+}
+
+int32 UAOCraftingComponent::GetMaxQueueSize() const
+{
+	// 随观察对象切换队列容量，和服务端入队检查使用相同配置。
+	return GetOrderOwner()->MaxQueueSize;
+}
+
 bool UAOCraftingComponent::RequestEnqueueRecipe(FName RecipeRowName)
 {
 	return RequestCraftRecipe(RecipeRowName, EAOCraftingRequestType::Single);
@@ -109,7 +179,8 @@ bool UAOCraftingComponent::RequestEnqueueRecipe(FName RecipeRowName)
 
 bool UAOCraftingComponent::RequestCraftRecipe(FName RecipeRowName, EAOCraftingRequestType RequestType)
 {
-	if (!RecipeRowName.IsValid())
+	// 网络请求携带原设施，禁止界面切换后误做另一张表的同名配方。
+	if (!Cast<APawn>(GetOwner()) || RecipeRowName.IsNone())
 	{
 		UpdateLastCraftRequestResult(BuildCraftRequestFailureResult(
 			RecipeRowName,
@@ -125,7 +196,8 @@ bool UAOCraftingComponent::RequestCraftRecipe(FName RecipeRowName, EAOCraftingRe
 		return RequestResult.bAccepted;
 	}
 
-	ServerRequestCraftRecipe(RecipeRowName, RequestType);
+	AAOWorkbench* Station = GetCurrentWorkbench();
+	ServerRequestCraftRecipe(RecipeRowName, RequestType, Station, Station != nullptr);
 	return true;
 }
 
@@ -151,12 +223,7 @@ TArray<FAOCraftingRecipeListEntryViewData> UAOCraftingComponent::BuildRecipeList
 		return Result;
 	}
 
-	int32 CharacterLevel = 1;
-	if (const AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner()))
-	{
-		CharacterLevel = OwnerCharacter->GetCharacterLevel();
-	}
-
+	// 列表可见性也查询实际操作者的工艺，避免只看等级而泄露隐藏配方。
 	TArray<AOCraftingComponentPrivate::FRecipeListBuildEntry> PendingEntries;
 	int32 DiscoveryOrder = 0;
 	for (const TPair<FName, uint8*>& RowPair : RecipeDataTable->GetRowMap())
@@ -167,7 +234,7 @@ TArray<FAOCraftingRecipeListEntryViewData> UAOCraftingComponent::BuildRecipeList
 			continue;
 		}
 
-		const bool bUnlocked = CharacterLevel >= RecipeRow->UnlockLevel;
+		const bool bUnlocked = KnowsRecipe(*RecipeRow);
 		if (!bUnlocked && !RecipeRow->bVisibleBeforeUnlock)
 		{
 			continue;
@@ -250,24 +317,25 @@ bool UAOCraftingComponent::BuildRecipeDetailViewData(FName RecipeRowName, FAOCra
 TArray<FAOCraftingQueueEntryViewData> UAOCraftingComponent::BuildQueueViewData() const
 {
 	TArray<FAOCraftingQueueEntryViewData> Result;
-	Result.Reserve(CraftingQueue.Num());
-
-	for (const FAOCraftingQueueEntry& QueueEntry : CraftingQueue)
+	// 已经支付的订单不再用当前缺料或队列已满来判定阻塞原因。
+	const auto& Orders = GetCraftingQueue();
+	Result.Reserve(Orders.Num());
+	for (const FAOCraftingQueueEntry& QueueEntry : Orders)
 	{
-		const FAOCraftingRecipeRow* RecipeRow = nullptr;
-		FindRecipeRow(QueueEntry.RecipeRowName, RecipeRow);
-		float ResolvedDurationSeconds = QueueEntry.ResolvedDurationSeconds;
-		const EAOCraftingRecipeBlockReason BlockReason =
-			ResolveRecipeBlockReason(QueueEntry.RecipeRowName, RecipeRow, ResolvedDurationSeconds);
-
 		FAOCraftingQueueEntryViewData& ViewData = Result.AddDefaulted_GetRef();
 		ViewData.QueueEntryId = QueueEntry.QueueEntryId;
 		ViewData.RecipeRowName = QueueEntry.RecipeRowName;
 		ViewData.PrimaryOutputDefinition = ResolvePrimaryOutputDefinition(QueueEntry.OutputEntries);
-		ViewData.BlockReason = BlockReason;
-		ViewData.State = QueueEntry.State == EAOCraftingQueueEntryState::Active
-			? EAOCraftingQueueEntryViewState::Active
-			: EAOCraftingQueueEntryViewState::Queued;
+		ViewData.BlockReason = QueueEntry.State == EAOCraftingQueueEntryState::OutputFull
+			? EAOCraftingRecipeBlockReason::OutputFull : EAOCraftingRecipeBlockReason::None;
+		switch (QueueEntry.State)
+		{
+		case EAOCraftingQueueEntryState::Active: ViewData.State = EAOCraftingQueueEntryViewState::Active; break;
+		case EAOCraftingQueueEntryState::Paused: ViewData.State = EAOCraftingQueueEntryViewState::Paused; break;
+		case EAOCraftingQueueEntryState::OutputFull: ViewData.State = EAOCraftingQueueEntryViewState::OutputFull; break;
+		default: ViewData.State = EAOCraftingQueueEntryViewState::Queued; break;
+		}
+		ViewData.SavedProgress = QueueEntry.SavedProgress;
 		ViewData.ResolvedDurationSeconds = QueueEntry.ResolvedDurationSeconds;
 		ViewData.StartServerWorldTimeSeconds = QueueEntry.StartServerWorldTimeSeconds;
 		ViewData.ExpectedFinishServerWorldTimeSeconds = QueueEntry.ExpectedFinishServerWorldTimeSeconds;
@@ -291,6 +359,9 @@ void UAOCraftingComponent::HandleOwnerRuntimeInterrupted()
 		World->GetTimerManager().ClearTimer(ActiveCraftingTimerHandle);
 	}
 
+	// 角色离开只暂停设施，只有实际拥有者被清理时才销毁它自己的订单。
+	if (WorkingAt.IsValid()) WorkingAt->StopWork();
+	AIWorkbench.Reset();
 	CraftingQueue.Reset();
 	NotifyCraftingObservationChanged();
 }
@@ -298,8 +369,13 @@ void UAOCraftingComponent::HandleOwnerRuntimeInterrupted()
 void UAOCraftingComponent::OnRegister()
 {
 	Super::OnRegister();
+	// 默认子对象在网络通道创建前就确定队列观察范围，角色队列不会广播给旁观者。
+	if (GetOwner())
+	{
+		DOREPDYNAMICCONDITION_SETCONDITION_FAST(ThisClass, CraftingQueue, Cast<APawn>(GetOwner()) ? COND_OwnerOnly : COND_None);
+	}
 
-	if (APawn* OwnerPawn = GetPawn<APawn>())
+	if (APawn* OwnerPawn = Cast<APawn>(GetOwner()))
 	{
 		if (UAOExtPawnComponent* ExtPawnComponent = UAOExtPawnComponent::FindAOExtPawnComponent(OwnerPawn))
 		{
@@ -313,6 +389,7 @@ void UAOCraftingComponent::BeginPlay()
 	Super::BeginPlay();
 
 	TryBindOwnerOutOfHealthDelegate();
+	// 观察库存绑定在实际拥有者上，关闭角色的菜单不会解除设施对成品区的监听。
 	BindObservedInventorySources();
 }
 
@@ -337,7 +414,9 @@ void UAOCraftingComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void UAOCraftingComponent::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME_CONDITION_NOTIFY(ThisClass, CraftingQueue, COND_OwnerOnly, REPNOTIFY_Always);
+	// 不能在此按当前对象改变类复制布局。用动态条件区分私有随身队列与公开设施。
+	DOREPLIFETIME_CONDITION_NOTIFY(ThisClass, CraftingQueue, COND_Dynamic, REPNOTIFY_Always);
+	DOREPLIFETIME_CONDITION(ThisClass, RecipeKnowledge, COND_OwnerOnly);
 }
 
 void UAOCraftingComponent::OnRep_CraftingQueue()
@@ -345,18 +424,14 @@ void UAOCraftingComponent::OnRep_CraftingQueue()
 	NotifyCraftingObservationChanged();
 }
 
-void UAOCraftingComponent::ServerRequestEnqueueRecipe_Implementation(FName RecipeRowName)
+void UAOCraftingComponent::ServerRequestCraftRecipe_Implementation(FName RecipeRowName, EAOCraftingRequestType RequestType,
+	AAOWorkbench* Station, bool bAtStation)
 {
-	const FAOCraftingRequestResult RequestResult = TryRequestCraftRecipeOnAuthority(RecipeRowName, EAOCraftingRequestType::Single);
-	UpdateLastCraftRequestResult(RequestResult);
-	ClientNotifyCraftRequestResult(RequestResult);
-}
-
-void UAOCraftingComponent::ServerRequestCraftRecipe_Implementation(FName RecipeRowName, EAOCraftingRequestType RequestType)
-{
-	const FAOCraftingRequestResult RequestResult = TryRequestCraftRecipeOnAuthority(RecipeRowName, RequestType);
-	UpdateLastCraftRequestResult(RequestResult);
-	ClientNotifyCraftRequestResult(RequestResult);
+	// 客户端指向的建筑可能已经销毁，网络空指针不能退回随身表。仅接受本角色当前选择的来源。
+	const bool bSame = Cast<APawn>(GetOwner()) && Station == GetCurrentWorkbench() && bAtStation == IsValid(Station);
+	const FAOCraftingRequestResult Result = bSame ? TryRequestCraftRecipeOnAuthority(RecipeRowName, RequestType)
+		: BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::Unavailable);
+	ClientNotifyCraftRequestResult(Result);
 }
 
 void UAOCraftingComponent::ClientNotifyCraftRequestResult_Implementation(const FAOCraftingRequestResult& RequestResult)
@@ -372,23 +447,24 @@ FAOCraftingRequestResult UAOCraftingComponent::TryRequestCraftRecipeOnAuthority(
 		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::InvalidRecipe);
 	}
 
-	if (CraftingQueue.Num() >= MaxQueueSize)
+	// 客户端预览与服务端写入选择相同的容器。
+	if (GetCraftingQueue().Num() >= GetMaxQueueSize())
 	{
 		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::QueueFull);
 	}
 
-	if (!IsRecipeUnlockedForOwner(RecipeRowName))
-	{
-		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::Locked);
-	}
-
-	FResolvedCraftingRecipeRuntimeData RuntimeData;
-	if (!ResolveRecipeRuntimeData(RecipeRowName, RuntimeData) || RuntimeData.RecipeRow == nullptr)
-	{
+	// 先用本次请求的设施表约束范围，再看实际操作者的知识。预览与提交均按同一配方行解析产物。
+	const FAOCraftingRecipeRow* Recipe = nullptr;
+	if (!FindRecipeRow(RecipeRowName, Recipe))
 		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::InvalidRecipe);
-	}
+	if (!KnowsRecipe(*Recipe))
+		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::Locked);
 
-	const int32 MaxCraftableCount = CountMaxCraftableCount(*RuntimeData.RecipeRow);
+	TArray<FAOCraftingResolvedItemEntry> Outputs;
+	if (!ResolveRecipeOutputs(*Recipe, Outputs))
+		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::InvalidRecipe);
+
+	const int32 MaxCraftableCount = CountMaxCraftableCount(*Recipe);
 	const int32 ActualCraftCount = ResolveActualCraftCount(RequestType, MaxCraftableCount);
 	if (ActualCraftCount <= 0)
 	{
@@ -401,68 +477,54 @@ FAOCraftingRequestResult UAOCraftingComponent::TryRequestCraftRecipeOnAuthority(
 			: (RequestType == EAOCraftingRequestType::Ten ? 10 : 1);
 
 	TArray<FAOCraftingMaterialConsumePlanEntry> ConsumePlan;
-	if (!BuildMaterialConsumePlan(*RuntimeData.RecipeRow, ActualCraftCount, ConsumePlan))
+	if (!BuildMaterialConsumePlan(*Recipe, ActualCraftCount, ConsumePlan))
 	{
 		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::MissingMaterials);
 	}
 
+	AAOWorkbench* Station = GetCurrentWorkbench();
+	UAOCraftingComponent* Orders = GetOrderOwner();
+	if (Orders->bCommitting || !Orders->HasOutputSpace(Outputs, ActualCraftCount, true))
+		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::OutputFull);
+
+	// 操作位和队首资格都要在扣料前确认。追加任务同样要能接续已付款的队首。
+	const bool bNeedsWorker = Station && Station->GetProduction() && Station->bRequiresOperator;
+	const bool bStarted = bNeedsWorker && !Station->GetWorker();
+	if (bNeedsWorker && ((!Orders->CraftingQueue.IsEmpty() && !Orders->CanContinue(Cast<APawn>(OwnerActor))) ||
+		!Station->BeginWork(Cast<APawn>(OwnerActor))))
+		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::Unavailable);
+
+	TGuardValue<bool> Commit(Orders->bCommitting, true);
 	int32 ConsumedPlanCount = 0;
 	if (!ExecuteMaterialConsumePlan(ConsumePlan, ConsumedPlanCount))
 	{
 		RollbackMaterialConsumePlan(ConsumePlan, ConsumedPlanCount);
+		if (bStarted) Station->StopWork();
 		return BuildCraftRequestFailureResult(RecipeRowName, RequestType, EAOCraftingRecipeBlockReason::MissingMaterials);
 	}
 
-	FAOCraftingQueueEntry& NewEntry = CraftingQueue.AddDefaulted_GetRef();
-	NewEntry.QueueEntryId = NextQueueEntryId++;
+	FAOCraftingQueueEntry& NewEntry = Orders->CraftingQueue.AddDefaulted_GetRef();
+	NewEntry.QueueEntryId = Orders->NextQueueEntryId++;
 	NewEntry.RecipeRowName = RecipeRowName;
 	NewEntry.State = EAOCraftingQueueEntryState::Queued;
-	NewEntry.ResolvedDurationSeconds = RuntimeData.ResolvedDurationSeconds;
+	NewEntry.ResolvedDurationSeconds = ResolveCraftingDurationSeconds(*Recipe);
 	NewEntry.TotalCraftCount = ActualCraftCount;
 	NewEntry.RemainingCraftCount = ActualCraftCount;
-	NewEntry.OutputEntries = RuntimeData.ResolvedOutputs;
+	NewEntry.OutputEntries = MoveTemp(Outputs);
+	NewEntry.SourceRecipeTable = GetOwnerCraftingRecipeTable();
 
-	NotifyCraftingObservationChanged();
-	RefreshActiveCraftingTimer();
+	if (Orders->CraftingQueue.Num() > 1 && Orders->CraftingQueue[0].State == EAOCraftingQueueEntryState::Active)
+		Orders->NotifyCraftingObservationChanged();
+	else
+		Orders->RefreshActiveCraftingTimer();
 	return BuildCraftRequestSuccessResult(RecipeRowName, RequestType, RequestedCraftCount, ActualCraftCount);
 }
 
-bool UAOCraftingComponent::TryEnqueueRecipeOnAuthority(FName RecipeRowName)
+bool UAOCraftingComponent::ResolveRecipeOutputs(const FAOCraftingRecipeRow& RecipeRow, TArray<FAOCraftingResolvedItemEntry>& OutOutputs) const
 {
-	return TryRequestCraftRecipeOnAuthority(RecipeRowName, EAOCraftingRequestType::Single).bAccepted;
-}
-
-bool UAOCraftingComponent::IsRecipeUnlockedForOwner(FName RecipeRowName) const
-{
-	int32 CharacterLevel = 1;
-	if (const AAOCharacter* OwnerCharacter = Cast<AAOCharacter>(GetOwner()))
-	{
-		CharacterLevel = OwnerCharacter->GetCharacterLevel();
-	}
-
-	const FAOCraftingRecipeRow* RecipeRow = nullptr;
-	if (!FindRecipeRow(RecipeRowName, RecipeRow) || RecipeRow == nullptr)
-	{
-		return false;
-	}
-
-	return CharacterLevel >= RecipeRow->UnlockLevel;
-}
-
-bool UAOCraftingComponent::ResolveRecipeRuntimeData(FName RecipeRowName, FResolvedCraftingRecipeRuntimeData& OutRuntimeData) const
-{
-	OutRuntimeData = FResolvedCraftingRecipeRuntimeData();
-
-	const FAOCraftingRecipeRow* RecipeRow = nullptr;
-	if (!FindRecipeRow(RecipeRowName, RecipeRow) || RecipeRow == nullptr)
-	{
-		return false;
-	}
-
-	OutRuntimeData.RecipeRow = RecipeRow;
-	OutRuntimeData.ResolvedDurationSeconds = ResolveCraftingDurationSeconds(*RecipeRow);
-
-	for (const FAOCraftingItemCount& OutputEntry : RecipeRow->OutputEntries)
+	// 仅接受目录中可创建且数量为正的产物。空配方或任一项缺失时，调用方不得扣料。
+	OutOutputs.Reset();
+	for (const FAOCraftingItemCount& OutputEntry : RecipeRow.OutputEntries)
 	{
 		const FAOItemCatalogRow* ItemCatalogRow = UAOGameData::Get().FindItemCatalogRowById(OutputEntry.ItemId);
 		if (OutputEntry.ItemId == INDEX_NONE || OutputEntry.Count <= 0 || ItemCatalogRow == nullptr || ItemCatalogRow->ItemDefinitionClass == nullptr)
@@ -470,13 +532,13 @@ bool UAOCraftingComponent::ResolveRecipeRuntimeData(FName RecipeRowName, FResolv
 			return false;
 		}
 
-		FAOCraftingResolvedItemEntry& ResolvedOutput = OutRuntimeData.ResolvedOutputs.AddDefaulted_GetRef();
+		FAOCraftingResolvedItemEntry& ResolvedOutput = OutOutputs.AddDefaulted_GetRef();
 		ResolvedOutput.ItemId = OutputEntry.ItemId;
 		ResolvedOutput.Count = OutputEntry.Count;
 		ResolvedOutput.ItemDefinitionClass = ItemCatalogRow->ItemDefinitionClass;
 	}
 
-	return !OutRuntimeData.ResolvedOutputs.IsEmpty();
+	return !OutOutputs.IsEmpty();
 }
 
 bool UAOCraftingComponent::BuildOutputReceiveBatch(const TArray<FAOCraftingResolvedItemEntry>& OutputEntries, FAOInventoryReceiveBatch& OutReceiveBatch) const
@@ -504,11 +566,18 @@ bool UAOCraftingComponent::BuildMaterialConsumePlan(
 	TArray<FAOCraftingMaterialConsumePlanEntry>& OutConsumePlan) const
 {
 	OutConsumePlan.Reset();
+	// 预览和服务端共用扣料预检。设施自供的配方不占库存，但仍需满足同一生产条件。
 	if (CraftCount <= 0)
 	{
 		return false;
 	}
 
+	if (RecipeRow.MaterialEntries.IsEmpty())
+	{
+		return CraftCount <= CountMaxCraftableCount(RecipeRow);
+	}
+
+	// 合并同类需求，再按库存登记顺序分摊到实际槽位。这里只记计划，缺料时不改变库存。
 	TArray<FAOCraftingItemCount> AggregatedRequirements;
 	for (const FAOCraftingItemCount& MaterialEntry : RecipeRow.MaterialEntries)
 	{
@@ -600,6 +669,15 @@ bool UAOCraftingComponent::BuildMaterialConsumePlan(
 
 int32 UAOCraftingComponent::CountMaxCraftableCount(const FAOCraftingRecipeRow& RecipeRow) const
 {
+	// 空材料不能自动变成无限产出。只允许可达的自供设施按时间生产，批量请求也只启动一次。
+	if (RecipeRow.MaterialEntries.IsEmpty())
+	{
+		const AAOWorkbench* Bench = GetCurrentWorkbench();
+		return Bench && Bench->bSuppliesMaterials && Bench->CanUse(Cast<APawn>(GetOwner())) &&
+			RecipeRow.BaseCraftDurationSeconds > 0.f ? 1 : 0;
+	}
+
+	// 普通配方按每种材料的库存求整批数，没有有效材料时保持拒绝。
 	int32 MaxCraftableCount = MAX_int32;
 	bool bHasValidRequirement = false;
 
@@ -620,6 +698,7 @@ int32 UAOCraftingComponent::CountMaxCraftableCount(const FAOCraftingRecipeRow& R
 		return 0;
 	}
 
+	// 每轮按配方交付一组产物，所有有效原料中最先用完的那种决定了批量上限。
 	return FMath::Max(0, MaxCraftableCount);
 }
 
@@ -648,6 +727,7 @@ FAOCraftingRequestResult UAOCraftingComponent::BuildCraftRequestFailureResult(
 	EAOCraftingRequestType RequestType,
 	EAOCraftingRecipeBlockReason FailureReason) const
 {
+	// 保留本次请求的配方和次数类型，用制造失败原因选择反馈文案，随后由调用方送回玩家。
 	FAOCraftingRequestResult RequestResult;
 	RequestResult.RecipeRowName = RecipeRowName;
 	RequestResult.RequestType = RequestType;
@@ -655,6 +735,12 @@ FAOCraftingRequestResult UAOCraftingComponent::BuildCraftRequestFailureResult(
 
 	switch (FailureReason)
 	{
+	case EAOCraftingRecipeBlockReason::OutputFull:
+		RequestResult.FeedbackText = FText::FromString(TEXT("成品区空间不足"));
+		break;
+	case EAOCraftingRecipeBlockReason::Unavailable:
+		RequestResult.FeedbackText = FText::FromString(TEXT("当前无法操作"));
+		break;
 	case EAOCraftingRecipeBlockReason::MissingMaterials:
 		RequestResult.FeedbackText = AOCraftingComponentPrivate::BuildMissingMaterialsText();
 		break;
@@ -709,6 +795,7 @@ bool UAOCraftingComponent::ExecuteMaterialConsumePlan(const TArray<FAOCraftingMa
 
 void UAOCraftingComponent::RollbackMaterialConsumePlan(const TArray<FAOCraftingMaterialConsumePlanEntry>& ConsumePlan, int32 ConsumedPlanCount)
 {
+	// 从最后一笔成功扣料往回处理，只恢复本次实际扣掉的数量。
 	for (int32 ConsumePlanIndex = FMath::Min(ConsumedPlanCount, ConsumePlan.Num()) - 1; ConsumePlanIndex >= 0; --ConsumePlanIndex)
 	{
 		const FAOCraftingMaterialConsumePlanEntry& ConsumePlanEntry = ConsumePlan[ConsumePlanIndex];
@@ -725,7 +812,8 @@ void UAOCraftingComponent::RollbackMaterialConsumePlan(const TArray<FAOCraftingM
 
 		int32 RestoreCount = ConsumePlanEntry.Count;
 		bool bRestored = false;
-		ConsumePlanEntry.InventoryComponent->AddItemDefinition(nullptr, ItemCatalogRow->ItemDefinitionClass, RestoreCount, bRestored);
+		// 回滚还原的是本事务已经扣掉的材料，即使角色原先满载也必须恢复。
+		ConsumePlanEntry.InventoryComponent->AddEntry(nullptr, ItemCatalogRow->ItemDefinitionClass, RestoreCount, bRestored);
 	}
 }
 
@@ -777,12 +865,13 @@ EAOCraftingRecipeBlockReason UAOCraftingComponent::ResolveRecipeBlockReason(
 		return EAOCraftingRecipeBlockReason::InvalidRecipe;
 	}
 
-	if (CraftingQueue.Num() >= MaxQueueSize)
+	// 客户端预览与服务端写入选择相同的容器。
+	if (GetCraftingQueue().Num() >= GetMaxQueueSize())
 	{
 		return EAOCraftingRecipeBlockReason::QueueFull;
 	}
 
-	if (!IsRecipeUnlockedForOwner(RecipeRowName))
+	if (!KnowsRecipe(*RecipeRow))
 	{
 		return EAOCraftingRecipeBlockReason::Locked;
 	}
@@ -790,9 +879,18 @@ EAOCraftingRecipeBlockReason UAOCraftingComponent::ResolveRecipeBlockReason(
 	OutResolvedDurationSeconds = ResolveCraftingDurationSeconds(*RecipeRow);
 
 	TArray<FAOCraftingMaterialConsumePlanEntry> ConsumePlan;
-	return BuildMaterialConsumePlan(*RecipeRow, 1, ConsumePlan)
-		? EAOCraftingRecipeBlockReason::None
-		: EAOCraftingRecipeBlockReason::MissingMaterials;
+	if (!BuildMaterialConsumePlan(*RecipeRow, 1, ConsumePlan)) return EAOCraftingRecipeBlockReason::MissingMaterials;
+	if (const AAOWorkbench* Station = GetCurrentWorkbench(); Station && Station->GetProduction())
+	{
+		const APawn* Pawn = Cast<APawn>(GetOwner());
+		if (Station->bRequiresOperator && ((Station->GetWorker() && Station->GetWorker() != Pawn) ||
+			(!Station->GetProduction()->CraftingQueue.IsEmpty() && !Station->GetProduction()->CanContinue(Pawn))))
+			return EAOCraftingRecipeBlockReason::Unavailable;
+		TArray<FAOCraftingResolvedItemEntry> Outputs;
+		if (!ResolveRecipeOutputs(*RecipeRow, Outputs)) return EAOCraftingRecipeBlockReason::InvalidRecipe;
+		if (!Station->GetProduction()->HasOutputSpace(Outputs, 1, true)) return EAOCraftingRecipeBlockReason::OutputFull;
+	}
+	return EAOCraftingRecipeBlockReason::None;
 }
 
 const UAOInventoryItemDefinition* UAOCraftingComponent::FindItemDefinitionByItemId(int32 ItemId) const
@@ -840,8 +938,14 @@ UAOInventoryItemDefinition* UAOCraftingComponent::ResolvePrimaryOutputDefinition
 
 bool UAOCraftingComponent::FindRecipeRow(FName RecipeRowName, const FAOCraftingRecipeRow*& OutRecipeRow) const
 {
+	// 切换设施或首次打开列表时，详情面板可能暂时没有选中项。清掉旧结果，等选中后再查表。
 	OutRecipeRow = nullptr;
+	if (RecipeRowName.IsNone())
+	{
+		return false;
+	}
 
+	// 只查当前来源的制造表。表结构不匹配或找不到该行时，调用方拿到空结果。
 	const UDataTable* CraftingRecipeDataTable = GetOwnerCraftingRecipeTable();
 	if (CraftingRecipeDataTable == nullptr || CraftingRecipeDataTable->GetRowStruct() != FAOCraftingRecipeRow::StaticStruct())
 	{
@@ -852,157 +956,162 @@ bool UAOCraftingComponent::FindRecipeRow(FName RecipeRowName, const FAOCraftingR
 	return OutRecipeRow != nullptr;
 }
 
-bool UAOCraftingComponent::StartNextQueuedEntry()
+bool UAOCraftingComponent::HasOutputSpace(const TArray<FAOCraftingResolvedItemEntry>& Outputs, int32 Count, bool bIncludePending) const
 {
-	if (FindActiveCraftingEntryIndex() != INDEX_NONE)
+	// 设施复用库存的整批预检，绝不把预留数量写成第二份存货。随身制造保留落地规则。
+	const auto* Station = Cast<AAOWorkbench>(GetOwner());
+	if (!Station) return true;
+	UAOInventoryComponent* Destination = Station->GetOutputInventory();
+	if (!Destination || Station->IsRemovalInProgress() || Count <= 0) return false;
+	FAOInventoryReceiveBatch Batch;
+	auto Append = [&Batch](const TArray<FAOCraftingResolvedItemEntry>& Items, int32 Times)
 	{
-		return true;
-	}
-
-	UWorld* World = GetWorld();
-	if (World == nullptr)
-	{
-		return false;
-	}
-
-	for (FAOCraftingQueueEntry& QueueEntry : CraftingQueue)
-	{
-		if (QueueEntry.State != EAOCraftingQueueEntryState::Queued)
+		for (const auto& Item : Items)
 		{
-			continue;
+			const int64 Units = int64(Item.Count) * Times;
+			if (Units <= 0 || Units > MAX_int32) return false;
+			auto& Entry = Batch.DefinitionEntries.AddDefaulted_GetRef();
+			Entry.ItemDefinitionClass = Item.ItemDefinitionClass;
+			Entry.Count = static_cast<int32>(Units);
 		}
-
-		QueueEntry.State = EAOCraftingQueueEntryState::Active;
-		QueueEntry.StartServerWorldTimeSeconds = World->GetTimeSeconds();
-		QueueEntry.ExpectedFinishServerWorldTimeSeconds =
-			QueueEntry.StartServerWorldTimeSeconds + FMath::Max(AOCraftingComponentPrivate::MinimumCraftDurationSeconds, QueueEntry.ResolvedDurationSeconds);
-
-		World->GetTimerManager().SetTimer(
-			ActiveCraftingTimerHandle,
-			this,
-			&ThisClass::HandleActiveCraftingFinished,
-			FMath::Max(AOCraftingComponentPrivate::MinimumCraftDurationSeconds, QueueEntry.ResolvedDurationSeconds),
-			false);
-
-		NotifyCraftingObservationChanged();
-		return true;
+		return !Items.IsEmpty();
+	};
+	if (bIncludePending)
+	{
+		for (const auto& Order : CraftingQueue)
+			if (!Append(Order.OutputEntries, Order.RemainingCraftCount)) return false;
 	}
-
-	return false;
+	return Append(Outputs, Count) && Destination->CanFullyAcceptInventoryBatch(Batch);
 }
 
-void UAOCraftingComponent::HandleActiveCraftingFinished()
+bool UAOCraftingComponent::CanContinue(const APawn* Pawn) const
 {
-	if (GetOwner() == nullptr || !GetOwner()->HasAuthority())
-	{
-		return;
-	}
+	// 已有订单不再检查材料。接手时只认当前台的原始配方和新操作者本人的知识。
+	const auto* Station = Cast<AAOWorkbench>(GetOwner());
+	if (!IsValid(Pawn) || !Station || CraftingQueue.IsEmpty()) return false;
+	const auto& Head = CraftingQueue[0];
+	const auto* Craft = Pawn->FindComponentByClass<UAOCraftingComponent>();
+	const auto* Row = Head.SourceRecipeTable && Head.SourceRecipeTable == Station->RecipeTable
+		? Head.SourceRecipeTable->FindRow<FAOCraftingRecipeRow>(Head.RecipeRowName, TEXT("Resume station")) : nullptr;
+	return Craft && Row && Craft->KnowsRecipe(*Row);
+}
 
-	const int32 ActiveCraftingEntryIndex = FindActiveCraftingEntryIndex();
-	if (!CraftingQueue.IsValidIndex(ActiveCraftingEntryIndex))
-	{
-		return;
-	}
-
-	FAOCraftingQueueEntry& ActiveEntry = CraftingQueue[ActiveCraftingEntryIndex];
-	bool bDeliverySucceeded = false;
-	FAOInventoryReceiveBatch OutputBatch;
-	if (BuildOutputReceiveBatch(ActiveEntry.OutputEntries, OutputBatch))
-	{
-		if (!UAOInventoryStatics::TryAddInventoryBatchToActor(GetOwner(), OutputBatch))
-		{
-			const bool bDropped = DropCraftingOutputsToWorld(ActiveEntry.OutputEntries);
-			ensureAlwaysMsgf(
-				bDropped,
-				TEXT("UAOCraftingComponent::HandleActiveCraftingFinished failed to deliver crafting outputs. Owner=%s Recipe=%s"),
-				*GetNameSafe(GetOwner()),
-				*ActiveEntry.RecipeRowName.ToString());
-		}
-		else
-		{
-			bDeliverySucceeded = true;
-		}
-	}
-
-	if (!bDeliverySucceeded && OutputBatch.IsEmpty())
-	{
-		bDeliverySucceeded = DropCraftingOutputsToWorld(ActiveEntry.OutputEntries);
-	}
-
-	if (!bDeliverySucceeded && !OutputBatch.IsEmpty())
-	{
-		bDeliverySucceeded = DropCraftingOutputsToWorld(ActiveEntry.OutputEntries);
-	}
-
-	if (!bDeliverySucceeded)
-	{
-		if (UWorld* World = GetWorld())
-		{
-			World->GetTimerManager().SetTimer(
-				ActiveCraftingTimerHandle,
-				this,
-				&ThisClass::HandleActiveCraftingFinished,
-				AOCraftingComponentPrivate::FailedDeliveryRetryDelaySeconds,
-				false);
-		}
-
-		return;
-	}
-
-	ActiveEntry.RemainingCraftCount = FMath::Max(0, ActiveEntry.RemainingCraftCount - 1);
-	if (ActiveEntry.RemainingCraftCount > 0)
-	{
-		if (UWorld* World = GetWorld())
-		{
-			ActiveEntry.StartServerWorldTimeSeconds = World->GetTimeSeconds();
-			ActiveEntry.ExpectedFinishServerWorldTimeSeconds =
-				ActiveEntry.StartServerWorldTimeSeconds + FMath::Max(AOCraftingComponentPrivate::MinimumCraftDurationSeconds, ActiveEntry.ResolvedDurationSeconds);
-
-			World->GetTimerManager().SetTimer(
-				ActiveCraftingTimerHandle,
-				this,
-				&ThisClass::HandleActiveCraftingFinished,
-				FMath::Max(AOCraftingComponentPrivate::MinimumCraftDurationSeconds, ActiveEntry.ResolvedDurationSeconds),
-				false);
-		}
-
-		NotifyCraftingObservationChanged();
-		return;
-	}
-
-	CraftingQueue.RemoveAt(ActiveCraftingEntryIndex);
+void UAOCraftingComponent::PauseProduction()
+{
+	// 移动、攻击或主动停工时按服务端时钟冻结进度，先停计时再通知。单独关菜单不会暂停。
+	if (!HasAuthority() || CraftingQueue.IsEmpty()) return;
+	auto& Head = CraftingQueue[0];
+	if (Head.State != EAOCraftingQueueEntryState::Active) return;
+	const float Duration = FMath::Max(Head.ResolvedDurationSeconds, AOCraftingComponentPrivate::MinimumCraftDurationSeconds);
+	Head.SavedProgress = FMath::Clamp((GetWorld()->GetTimeSeconds() - Head.StartServerWorldTimeSeconds) / Duration, 0.f, 1.f);
+	GetWorld()->GetTimerManager().ClearTimer(ActiveCraftingTimerHandle);
+	Head.State = EAOCraftingQueueEntryState::Paused;
 	NotifyCraftingObservationChanged();
-	RefreshActiveCraftingTimer();
-}
-
-int32 UAOCraftingComponent::FindActiveCraftingEntryIndex() const
-{
-	for (int32 QueueEntryIndex = 0; QueueEntryIndex < CraftingQueue.Num(); ++QueueEntryIndex)
-	{
-		if (CraftingQueue[QueueEntryIndex].State == EAOCraftingQueueEntryState::Active)
-		{
-			return QueueEntryIndex;
-		}
-	}
-
-	return INDEX_NONE;
-}
-
-void UAOCraftingComponent::NotifyCraftingObservationChanged()
-{
-	OnCraftingObservationChanged.Broadcast();
 }
 
 void UAOCraftingComponent::RefreshActiveCraftingTimer()
 {
-	if (GetOwner() == nullptr || !GetOwner()->HasAuthority())
+	// 只有服务端推进订单。追加订单或收到库存通知时，不重置已经开始的计时。
+	if (!HasAuthority() || (!CraftingQueue.IsEmpty() && CraftingQueue[0].State == EAOCraftingQueueEntryState::Active)) return;
+
+	// 设施操作位只属于队首，暂停时不能越过它启动下一项。无人值守的自动设施只检查空间。
+	auto* Station = Cast<AAOWorkbench>(GetOwner());
+	if (CraftingQueue.IsEmpty())
 	{
+		if (Station) Station->StopWork();
 		return;
 	}
-
-	if (FindActiveCraftingEntryIndex() == INDEX_NONE)
+	auto& Head = CraftingQueue[0];
+	if (Station)
 	{
-		StartNextQueuedEntry();
+		if (Station->IsRemovalInProgress() || Station->IsActorBeingDestroyed()) return;
+		if (!HasOutputSpace(Head.OutputEntries, 1, false))
+		{
+			Head.State = EAOCraftingQueueEntryState::OutputFull;
+			NotifyCraftingObservationChanged();
+			return;
+		}
+		if (Station->bRequiresOperator)
+		{
+			APawn* Worker = Station->GetWorker();
+			if (!Station->CanOperate(Worker) || !CanContinue(Worker))
+			{
+				Head.State = EAOCraftingQueueEntryState::Paused;
+				Station->StopWork();
+				NotifyCraftingObservationChanged();
+				return;
+			}
+			// 换人时只按新操作者的速度折算未完成的部分，已经产生的工作量不变。
+			const auto* Row = Head.SourceRecipeTable->FindRow<FAOCraftingRecipeRow>(Head.RecipeRowName, TEXT("Station speed"));
+			Head.ResolvedDurationSeconds = Worker->FindComponentByClass<UAOCraftingComponent>()->ResolveCraftingDurationSeconds(*Row);
+		}
+	}
+	const float Duration = FMath::Max(Head.ResolvedDurationSeconds, AOCraftingComponentPrivate::MinimumCraftDurationSeconds);
+	Head.State = EAOCraftingQueueEntryState::Active;
+	Head.StartServerWorldTimeSeconds = GetWorld()->GetTimeSeconds() - Duration * Head.SavedProgress;
+	Head.ExpectedFinishServerWorldTimeSeconds = Head.StartServerWorldTimeSeconds + Duration;
+	// 若上次已完成但没能入库，下一次只需重试交付；零延时在 UE 会清除计时器。
+	GetWorld()->GetTimerManager().SetTimer(ActiveCraftingTimerHandle, this, &ThisClass::HandleActiveCraftingFinished,
+		FMath::Max(AOCraftingComponentPrivate::MinimumCraftDurationSeconds, Duration * (1.f - Head.SavedProgress)), false);
+	NotifyCraftingObservationChanged();
+}
+
+void UAOCraftingComponent::HandleActiveCraftingFinished()
+{
+	// 先复查操作者，再提交当前一批。库存变更的同步通知不能提前启动第二次交付。
+	if (!HasAuthority() || bCommitting || CraftingQueue.IsEmpty() || CraftingQueue[0].State != EAOCraftingQueueEntryState::Active) return;
+	auto* Station = Cast<AAOWorkbench>(GetOwner());
+	if (Station && Station->bRequiresOperator && !Station->CanOperate(Station->GetWorker()))
+	{
+		Station->StopWork();
+		return;
+	}
+	TGuardValue<bool> Commit(bCommitting, true);
+	auto& Head = CraftingQueue[0];
+	FAOInventoryReceiveBatch Batch;
+	const bool bBuilt = BuildOutputReceiveBatch(Head.OutputEntries, Batch);
+	const bool bDelivered = Station
+		? bBuilt && HasOutputSpace(Head.OutputEntries, 1, false) && Station->GetOutputInventory()->TryAddInventoryBatch(Batch)
+		: (bBuilt && UAOInventoryStatics::TryAddInventoryBatchToActor(GetOwner(), Batch)) || DropCraftingOutputsToWorld(Head.OutputEntries);
+	if (!bDelivered)
+	{
+		if (Station)
+		{
+			// 不丢到地上，也不重复加工。取走成品后由库存通知唤醒队首。
+			Head.SavedProgress = 1.f;
+			Head.State = EAOCraftingQueueEntryState::OutputFull;
+			NotifyCraftingObservationChanged();
+		}
+		else
+		{
+			GetWorld()->GetTimerManager().SetTimer(ActiveCraftingTimerHandle, this, &ThisClass::HandleActiveCraftingFinished,
+				AOCraftingComponentPrivate::FailedDeliveryRetryDelaySeconds, false);
+		}
+		return;
+	}
+	if (--Head.RemainingCraftCount == 0) CraftingQueue.RemoveAt(0);
+	else
+	{
+		Head.SavedProgress = 0.f;
+		Head.State = EAOCraftingQueueEntryState::Queued;
+	}
+	RefreshActiveCraftingTimer();
+	if (CraftingQueue.IsEmpty()) NotifyCraftingObservationChanged();
+}
+
+void UAOCraftingComponent::NotifyCraftingObservationChanged()
+{
+	// 本地界面一直观察角色组件。仅把变化通知送到正在看这座设施的玩家，不复制第二份队列。
+	OnCraftingObservationChanged.Broadcast();
+	if (auto* Station = Cast<AAOWorkbench>(GetOwner()); Station && GetWorld())
+	{
+		for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+		{
+			const auto* PC = It->Get();
+			const APawn* Pawn = PC && PC->IsLocalController() ? PC->GetPawn() : nullptr;
+			auto* Craft = Pawn ? Pawn->FindComponentByClass<UAOCraftingComponent>() : nullptr;
+			if (Craft && Craft->GetCurrentWorkbench() == Station) Craft->OnCraftingObservationChanged.Broadcast();
+		}
 	}
 }
 
@@ -1071,14 +1180,40 @@ bool UAOCraftingComponent::DropCraftingOutputsToWorld(const TArray<FAOCraftingRe
 	return true;
 }
 
+void UAOCraftingComponent::SetAIWorkbench(AAOWorkbench* Station)
+{
+	// 只有服务端的非玩家角色需要行为目标。实际取物或下单时仍要复查可达性。
+	const APawn* Pawn = Cast<APawn>(GetOwner());
+	if (HasAuthority() && Pawn && !Pawn->IsPlayerControlled() && (!Station || Station->CanUse(Pawn)))
+		AIWorkbench = Station;
+}
+
+AAOWorkbench* UAOCraftingComponent::GetCurrentWorkbench() const
+{
+	// 设施组件自身不再查找其他订单来源。玩家用正式会话，AI 只保留弱目标引用。
+	const APawn* Pawn = Cast<APawn>(GetOwner());
+	const AController* Controller = Pawn ? Pawn->GetController() : nullptr;
+	if (!Controller) return nullptr;
+	const auto* Session = Controller->FindComponentByClass<UAOInteractionSessionComponent>();
+	if (Session) return Cast<AAOWorkbench>(Session->GetCurrentInteractableActor());
+	// AI 离开设施后恢复随身配方，不能因旧目标仍在世界里就一直阻断随身制造。
+	return AIWorkbench.IsValid() && AIWorkbench->CanUse(Pawn) ? AIWorkbench.Get() : nullptr;
+}
+
 const UDataTable* UAOCraftingComponent::GetOwnerCraftingRecipeTable() const
 {
-	const APawn* OwnerPawn = GetPawn<APawn>();
+	// 先确认角色仍存在。设施会话尚未关闭时只接受该设施的表，失去可达性后立即停止接单。
+	const APawn* OwnerPawn = Cast<APawn>(GetOwner());
 	if (OwnerPawn == nullptr)
 	{
 		return nullptr;
 	}
 
+	if (const AAOWorkbench* Bench = GetCurrentWorkbench())
+	{
+		return Bench->CanUse(OwnerPawn) ? Bench->RecipeTable.Get() : nullptr;
+	}
+	// 没有设施时才回到角色的随身表，装配未完成时暂时没有配方。
 	const UAOExtPawnComponent* ExtPawnComponent = UAOExtPawnComponent::FindAOExtPawnComponent(OwnerPawn);
 	if (ExtPawnComponent == nullptr)
 	{
@@ -1091,7 +1226,8 @@ const UDataTable* UAOCraftingComponent::GetOwnerCraftingRecipeTable() const
 
 const UAOCombatAttributeSet* UAOCraftingComponent::ResolveCombatAttributeSet() const
 {
-	const APawn* OwnerPawn = GetPawn<APawn>();
+	// 设施没有角色属性。只有角色才沿扩展组件取战斗属性，未就绪时返回空。
+	const APawn* OwnerPawn = Cast<APawn>(GetOwner());
 	if (OwnerPawn == nullptr)
 	{
 		return nullptr;
@@ -1111,7 +1247,8 @@ const UAOCombatAttributeSet* UAOCraftingComponent::ResolveCombatAttributeSet() c
 
 const UAOHealthAttributeSet* UAOCraftingComponent::ResolveHealthAttributeSet() const
 {
-	const APawn* OwnerPawn = GetPawn<APawn>();
+	// 仅角色通过扩展组件查找生命属性，设施不订阅操作者的死亡事件。
+	const APawn* OwnerPawn = Cast<APawn>(GetOwner());
 	if (OwnerPawn == nullptr)
 	{
 		return nullptr;
@@ -1180,6 +1317,12 @@ void UAOCraftingComponent::CollectOwnerInventoryComponentsInRegistrationOrder(TA
 		return;
 	}
 
+	// 设施制造绝不把成品、玩家背包或周围其他容器计为原料。
+	if (const auto* Station = GetCurrentWorkbench(); Station && Station->GetInputInventory())
+	{
+		OutInventoryComponents.Add(Station->GetInputInventory());
+		return;
+	}
 	const TArray<UActorComponent*> InventoryComponents = OwnerActor->GetComponentsByInterface(UInventoryInterface::StaticClass());
 	for (UActorComponent* ActorComponent : InventoryComponents)
 	{
@@ -1229,5 +1372,10 @@ void UAOCraftingComponent::UnbindObservedInventorySources()
 
 void UAOCraftingComponent::HandleObservedInventoryChanged()
 {
-	NotifyCraftingObservationChanged();
+	// 成品被取走后立即复查整批空间，正在交付时忽略同步回调，待剩余次数更新再通知。
+	if (bCommitting) return;
+	if (HasAuthority() && !CraftingQueue.IsEmpty() && CraftingQueue[0].State == EAOCraftingQueueEntryState::OutputFull)
+		RefreshActiveCraftingTimer();
+	else
+		NotifyCraftingObservationChanged();
 }

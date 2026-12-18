@@ -32,6 +32,7 @@ namespace AOCombatEventTags
 		"GameplayEvent.Combat.ParriedReact.Finish",
 		"Finish parried react ability");
 
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(GameplayEvent_Combat_Roll_PerfectDodgeSuccess, "GameplayEvent.Combat.Roll.PerfectDodgeSuccess", "Successful perfect dodge");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(
 		GameplayEvent_Combat_Block_ParrySuccess,
 		"GameplayEvent.Combat.Block.ParrySuccess",

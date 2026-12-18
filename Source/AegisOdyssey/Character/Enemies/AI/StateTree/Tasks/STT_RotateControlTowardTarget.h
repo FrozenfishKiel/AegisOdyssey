@@ -17,6 +17,10 @@ struct FSTT_RotateControlTowardTargetInstanceData
 	UPROPERTY(EditAnywhere, Category = "Input")
 	TObjectPtr<AActor> TargetActor = nullptr;
 
+	// 注视绑定允许为空时，以控制器的 Gameplay Focus 跟随观察输出。没有观察目标时恢复导航朝向。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	bool bFollowAttention = false;
+
 	// 基础旋转速度，单位是“每秒多少度”。
 	// 我们用恒定插值而不是弹簧插值，这样更容易像“玩家手动转鼠标”的固定速度。
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ClampMin = "0.0", UIMin = "0.0"))
@@ -82,8 +86,12 @@ struct AEGISODYSSEY_API FSTT_RotateControlTowardTarget : public FStateTreeTaskCo
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 准备控制器。持续观察模式可在没有关注对象时先运行。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	// 跟随观察输出更新焦点，或按配置转向独立的动作目标。
 	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	// 观察模式退出时清除共享的 Gameplay 焦点，由控制器选择余下的焦点。
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 
 private:
 	AAIController* ResolveAIController(const FStateTreeExecutionContext& Context) const;

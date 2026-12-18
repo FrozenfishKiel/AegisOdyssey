@@ -10,6 +10,7 @@
 
 class IInteractableTarget;
 class UAbilitySystemComponent;
+class UTexture2D;
 
 /**
  * 交互选项描述。
@@ -25,6 +26,26 @@ public:
 	UPROPERTY(BlueprintReadWrite, Category = "AO|Interaction")
 	TScriptInterface<IInteractableTarget> InteractableTarget;
 
+	/** 目标内唯一的操作身份。对象提供，角色和服务器用它匹配本次请求，重排列表不改变操作。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
+	FGameplayTag ActionTag;
+
+	/** 完成操作需要连续保持的秒数。对象设置，服务器计时，零表示按下即可提交。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction", meta=(ClampMin="0"))
+	float HoldSeconds = 0.f;
+
+	/** 当前阻止操作的原因。对象重新查询时填写，非空时允许浏览但拒绝提交。 */
+	UPROPERTY(BlueprintReadOnly, Category = "AO|Interaction")
+	FText DisabledReason;
+
+	/** 场景中这组操作所属的对象名称。对象提供，列表用来区分多组同类动作。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
+	FText TargetName;
+
+	/** 对象的现有物品图标。可由目标从物品定义取出，列表在组标题或单项左侧显示。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
+	TObjectPtr<UTexture2D> Icon = nullptr;
+
 	/** 选项主标题。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
 	FText Text;
@@ -33,15 +54,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
 	FText SubText;
 
-	/** 旧交互链使用的能力类型。 */
+	/** 旧拾取物蓝图的能力配置。保留序列化兼容，角色按 ActionTag 请求，不再额外激活第二次拾取。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AO|Interaction")
 	TSubclassOf<UGameplayAbility> InteractionAbilityToGrant = nullptr;
 
-	/** 运行时解析出的目标交互能力句柄。 */
+	/** 既有蓝图拆分结构引脚保留的旧句柄。当前操作不从客户端句柄判断资格。 */
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Interaction")
 	FGameplayAbilitySpecHandle TargetInteractionAbilityHandle;
 
-	/** 运行时解析出的目标能力系统组件。 */
+	/** 既有选项蓝图结构中的能力组件引用。当前扫描不填充，不能作为交互的前置条件。 */
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Interaction")
 	TObjectPtr<UAbilitySystemComponent> TargetAbilitySystem = nullptr;
 
@@ -50,15 +71,22 @@ public:
 	TSoftClassPtr<UCommonActivatableWidget> InteractionWidgetClass;
 
 public:
-	FORCEINLINE bool operator==(const FInteractionOption& Other) const
+	// 选择只绑定到这一个对象的这一种操作，名称、禁用原因和进度变化不抢走焦点。
+	bool IsSameAction(const FInteractionOption& Other) const
 	{
-		return InteractableTarget == Other.InteractableTarget &&
+		return InteractableTarget.GetObject() == Other.InteractableTarget.GetObject() && ActionTag == Other.ActionTag;
+	}
+
+	// 对比行内容时按实际显示的文字判断，避免现场构造的 FText 每次扫描都被当作新提示。
+	bool operator==(const FInteractionOption& Other) const
+	{
+		return IsSameAction(Other) && HoldSeconds == Other.HoldSeconds && Icon == Other.Icon &&
+			TargetName.EqualTo(Other.TargetName) && DisabledReason.EqualTo(Other.DisabledReason) &&
 			InteractionAbilityToGrant == Other.InteractionAbilityToGrant &&
 			TargetAbilitySystem == Other.TargetAbilitySystem &&
 			TargetInteractionAbilityHandle == Other.TargetInteractionAbilityHandle &&
 			InteractionWidgetClass == Other.InteractionWidgetClass &&
-			Text.IdenticalTo(Other.Text) &&
-			SubText.IdenticalTo(Other.SubText);
+			Text.EqualTo(Other.Text) && SubText.EqualTo(Other.SubText);
 	}
 
 	FORCEINLINE bool operator!=(const FInteractionOption& Other) const
@@ -66,8 +94,4 @@ public:
 		return !operator==(Other);
 	}
 
-	FORCEINLINE bool operator<(const FInteractionOption& Other) const
-	{
-		return InteractableTarget.GetInterface() < Other.InteractableTarget.GetInterface();
-	}
 };

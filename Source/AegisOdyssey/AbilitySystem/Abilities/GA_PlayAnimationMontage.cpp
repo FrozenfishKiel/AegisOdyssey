@@ -1,7 +1,8 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "GA_PlayAnimationMontage.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "AegisOdyssey/AOLogChannels.h"
 #include "Animation/AnimInstance.h"
@@ -16,6 +17,7 @@ UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_Ability_Input_PlayUnEquipMontage, "Ability.Inp
 UGA_PlayAnimationMontage::UGA_PlayAnimationMontage(const FObjectInitializer& ObjectInitializer)
 	:Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	Montage = nullptr;
 	NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::LocalPredicted;
 
@@ -75,16 +77,19 @@ void UGA_PlayAnimationMontage::EndAbility(const FGameplayAbilitySpecHandle Handl
 	const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo,
 	bool bReplicateEndAbility, bool bWasCancelled)
 {
+	// 断线或换行为时，取消通知可能让动画中断回调先结束能力。GAS 随后的结束请求不能再清理一次。
+	if (!IsActive() || !IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+
+	// 正常播完或中断都先撤掉本次播放监听，清空动画引用，再由父类完成能力结算。
 	if (PlayMontageAndWaitTask)
 	{
 		PlayMontageAndWaitTask->EndTask();
 		PlayMontageAndWaitTask = nullptr;
 	}
-
-	if (Montage)
-	{
-		Montage = nullptr;
-	}
+	Montage = nullptr;
 	
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }
@@ -156,15 +161,10 @@ void UGA_PlayAnimationMontage::OnMontageBlendedOut()
 
 void UGA_PlayAnimationMontage::OnMontageInterrupted()
 {
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }
 
 void UGA_PlayAnimationMontage::OnMontageCancelled()
 {
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
-}
-
-void UGA_PlayAnimationMontage::OnMovementInputDetected()
-{
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
 }

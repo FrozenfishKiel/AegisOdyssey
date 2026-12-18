@@ -79,8 +79,11 @@ void UAOInventoryStatics::AppendInventoryComponentsFromActor(const AActor* Targe
 	}
 }
 
-bool UAOInventoryStatics::CanActorFullyAcceptInventoryBatch(const AActor* TargetActor, const FAOInventoryReceiveBatch& ReceiveBatch)
+bool UAOInventoryStatics::CanActorFullyAcceptInventoryBatch(const AActor* TargetActor,
+	const FAOInventoryReceiveBatch& ReceiveBatch, bool* bOutOverweight)
 {
+	// 先试快捷栏再试其他接收组件。只有全部失败时才报告是否有容器能放下、却会超重。
+	if (bOutOverweight) *bOutOverweight = false;
 	if (ReceiveBatch.IsEmpty())
 	{
 		return true;
@@ -90,7 +93,8 @@ bool UAOInventoryStatics::CanActorFullyAcceptInventoryBatch(const AActor* Target
 	CollectInventoryComponentsFromActor(TargetActor, InventoryComponents);
 	const UAOInventoryComponent* PreferredQuickBarComponent = FindPreferredQuickBarInventoryComponent(TargetActor, InventoryComponents);
 
-	if (PreferredQuickBarComponent != nullptr && PreferredQuickBarComponent->CanFullyAcceptInventoryBatch(ReceiveBatch))
+	bool bWeightBlocked = false;
+	if (PreferredQuickBarComponent && PreferredQuickBarComponent->CanFullyAcceptInventoryBatch(ReceiveBatch, &bWeightBlocked))
 	{
 		return true;
 	}
@@ -102,12 +106,15 @@ bool UAOInventoryStatics::CanActorFullyAcceptInventoryBatch(const AActor* Target
 			continue;
 		}
 
-		if (InventoryComponent->CanFullyAcceptInventoryBatch(ReceiveBatch))
+		bool bOverweight = false;
+		if (InventoryComponent->CanFullyAcceptInventoryBatch(ReceiveBatch, &bOverweight))
 		{
 			return true;
 		}
+		bWeightBlocked |= bOverweight;
 	}
 
+	if (bOutOverweight) *bOutOverweight = bWeightBlocked;
 	return false;
 }
 

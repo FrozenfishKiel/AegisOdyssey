@@ -59,19 +59,11 @@ struct FBlockTargetData : public FGameplayAbilityTargetData
 	UPROPERTY(BlueprintReadWrite, Category = "Block")
 	float StartTime;
 
-	/**
-	 * 获取脚本结构体类型
-	 * @return 返回FLightAttackTargetData的静态结构体
-	 */
+	// 能力按载荷的实际类型识别防御动画与输入，避免把其他动作数据解释成格挡。
 	virtual UScriptStruct* GetScriptStruct() const override
 	{
 		return FBlockTargetData::StaticStruct();
 	}
-
-	/**
-	 * 转换为字符串表示
-	 * @return 返回描述性的字符串
-	 */
 
 	/**
 	 * 网络序列化
@@ -113,8 +105,17 @@ class AEGISODYSSEY_API UGA_Block : public UAOGameplayAbility
 {
 	GENERATED_BODY()
 	UGA_Block(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+	// 激活前检查 GAS 限制和本次角色是否有效；支持状态树在能力尚未激活时查询，失败不改变角色状态。
 	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags = nullptr, const FGameplayTagContainer* TargetTags = nullptr, FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
+	// 进入格挡时申请走路步态，按动作载荷启动防御，并等待输入释放。
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+public:
+	// 行为主动结束按住防御时复用松键的收招。动画退出后仍通过 EndAbility 清理。
+	void ReleaseDefense();
+private:
+	// 本次主动选择的防御方式。只有能力处于活动期时，把它写到角色上供命中结算读取。
+	FGameplayTag ActiveDefenseMethod;
+	// 松手或被打断后释放格挡持有的走路请求，以及本次防御的任务和效果。
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
 	virtual void ApplyCooldown(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) const override;
 	virtual const FGameplayTagContainer* GetCooldownTags() const override;
@@ -123,8 +124,10 @@ protected:
 	void OnMontageCompleted();
 	UFUNCTION()
 	void OnMontageBlendedOut();
+	// 播放权交给别的动作时结束主动防御。
 	UFUNCTION()
 	void OnMontageInterrupted();
+	// 防御播放被取消时释放主动防御的状态。
 	UFUNCTION()
 	void OnMontageCancelled();
 	UFUNCTION()
@@ -143,6 +146,7 @@ protected:
 private:
 	void PlayStartBlockAnimation();
 	void PlayLoopBlockAnimation();
+	// 释放防御后播放收招；没有配置收招动作时立即结束能力。
 	void PlayEndBlockAnimation();
 	void GetCombatWindowTagsFromMontage(UAnimMontage* InMontage, TArray<FGameplayTag>& OutTags);
 	void SetCharacterRotationToBlockDirection();
@@ -201,6 +205,8 @@ private:
 	FName StartSection;
 	float StartTime = 0.f;
 	FActiveGameplayEffectHandle BlockActiveEffectHandle;
+	// 本次格挡是否持有走路请求。结束时只释放自己的计数。
+	bool bOwnsWalkRequest = false;
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Rotation", meta = (AllowPrivateAccess = "true"))
 	float RotationInterpSpeed;
 };

@@ -1,0 +1,95 @@
+{
+  "schema_version": "2.1",
+  "status": "active",
+  "session_id": "",
+  "created_at": "2026-11-30T10:33:44.582491+08:00",
+  "updated_at": "2026-11-30T19:04:00.835862+08:00",
+  "goal": {
+    "outcome": "只替换长矛第三槽为确认交付的进步旋扫并在TestMap真实入口试玩",
+    "non_goals": [
+      "不修改与本次目标和验收无关的区域"
+    ]
+  },
+  "map": {
+    "project_root": "D:\\UnreaProjects\\AegisOdyssey",
+    "project_type": "unreal-engine",
+    "local_harness": null,
+    "adapter": null,
+    "entry_points": [],
+    "relevant_paths": [
+      "Content/Developers/AnimationTrials/ThirdSpiralSweep",
+      "Content/Games/Animations/Characters/Combat/Spear/Anim_SpearCombo_02_03_Montage.uasset",
+      "Saved/AnimationTrials"
+    ],
+    "required_context": [],
+    "context_fingerprints": {},
+    "unknowns": []
+  },
+  "acceptance": [
+    {
+      "id": "A1",
+      "criterion": "现有编辑器构建可用",
+      "verification": "D:/UE_5.8/Engine/Build/BatchFiles/Build.bat AegisOdysseyEditor Win64 Development D:/UnreaProjects/AegisOdyssey/AegisOdyssey.uproject -WaitMutex -DisablePlugins=RiderLink",
+      "verification_mode": "machine",
+      "trusted_sources": [
+        "hook-observed",
+        "tool-generated"
+      ]
+    }
+  ],
+  "boundaries": {
+    "allowed_paths": [
+      "Content/Developers/AnimationTrials/ThirdSpiralSweep",
+      "Content/Games/Animations/Characters/Combat/Spear/Anim_SpearCombo_02_03_Montage.uasset",
+      "Saved/AnimationTrials"
+    ],
+    "forbidden_changes": [
+      "无关重构",
+      "撤销用户已有改动",
+      "未经确认扩大任务范围"
+    ],
+    "risk_level": "low",
+    "confirmations": []
+  },
+  "baseline": {
+    "required": false,
+    "checks": [],
+    "evidence": []
+  },
+  "observability": {
+    "sources": [
+      "输入触发、游戏镜头、运行日志、资产回读"
+    ],
+    "blind_spots": []
+  },
+  "comment_contract": {
+    "targets": [],
+    "not_applicable_reason": "仅动画资产与配置，无工程源码或蓝图图表改动",
+    "scan": {
+      "status": "not_applicable",
+      "files_scanned": 0,
+      "comments_scanned": 0,
+      "errors": [],
+      "review_candidates": [],
+      "timestamp": "2026-11-30T19:04:00.835862+08:00"
+    },
+    "decisions": [],
+    "review": ""
+  },
+  "evidence": [
+    {
+      "acceptance_id": "A1",
+      "kind": "command",
+      "result": "pass",
+      "summary": "Harness 验证工具执行完成，退出码 0",
+      "command": "D:/UE_5.8/Engine/Build/BatchFiles/Build.bat AegisOdysseyEditor Win64 Development D:/UnreaProjects/AegisOdyssey/AegisOdyssey.uproject -WaitMutex -DisablePlugins=RiderLink",
+      "source": "tool-generated",
+      "timestamp": "2026-11-30T10:37:39.575617+08:00",
+      "limitations": ""
+    }
+  ],
+  "observed_failures": [],
+  "touched_paths": [],
+  "self_review": "",
+  "handoff": ""
+}

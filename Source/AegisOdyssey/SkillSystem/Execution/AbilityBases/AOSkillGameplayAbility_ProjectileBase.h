@@ -32,7 +32,7 @@ protected:
 	// 基类默认返回空，防止“定义里一份、GA 里一份”双入口重复。
 	virtual TSubclassOf<AActor> GetProjectileActorClassToSpawn() const;
 
-	// 统一把执行定义里的“原点语义”解析成最终世界变换。
+	// 生成投射体前根据执行定义、施法者和可用的玩家视角求出世界变换。缺少定义或施法者时返回 false。
 	bool ResolveProjectileSpawnTransform(FTransform& OutSpawnTransform) const;
 
 	// 按执行定义生成投射体。

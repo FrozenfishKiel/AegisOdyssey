@@ -1,8 +1,11 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "GA_HeavyAttack.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 
 #include "AbilitySystemBlueprintLibrary.h"
+#include "AegisOdyssey/AbilitySystem/AOAbilitySystem.h"
+#include "AegisOdyssey/Animation/NotifyState/AOAttackEffectWindow.h"
 #include "AbilitySystemGlobals.h"
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "AegisOdyssey/AOLogChannels.h"
@@ -20,130 +23,13 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Controller.h"
 #include "InterchangeTranslatorBase.h"
-#include "Kismet/KismetSystemLibrary.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GA_HeavyAttack)
-
-namespace AOHeavyAttackTracePrivate
-{
-	constexpr float TraceRadius = 12.0f;
-	constexpr float DebugDrawSeconds = 0.03f;
-
-	static FString BuildHitActorSummary(const TArray<FHitResult>& Hits)
-	{
-		TArray<FString> ActorNames;
-		ActorNames.Reserve(Hits.Num());
-		for (const FHitResult& Hit : Hits)
-		{
-			ActorNames.Add(GetNameSafe(Hit.GetActor()));
-		}
-
-		return ActorNames.Num() > 0
-			? FString::Join(ActorNames, TEXT(","))
-			: FString(TEXT("None"));
-	}
-
-	static void AppendTraceHits(
-		UObject* WorldContextObject,
-		const FVector& CurrentTraceStart,
-		const FVector& CurrentTraceEnd,
-		const TArray<TEnumAsByte<EObjectTypeQuery>>& ObjectTypes,
-		const TArray<AActor*>& IgnoreActors,
-		TArray<FHitResult>& OutHits)
-	{
-		UKismetSystemLibrary::SphereTraceMultiForObjects(
-			WorldContextObject,
-			CurrentTraceStart,
-			CurrentTraceEnd,
-			TraceRadius,
-			ObjectTypes,
-			false,
-			IgnoreActors,
-			EDrawDebugTrace::ForOneFrame,
-			OutHits,
-			true,
-			FLinearColor::Red,
-			FLinearColor::Green,
-			DebugDrawSeconds);
-	}
-
-	static void AppendContinuousTraceHits(
-		UObject* WorldContextObject,
-		const USceneComponent* TraceComponent,
-		const FVector& CurrentTraceStart,
-		const FVector& CurrentTraceEnd,
-		const TArray<TEnumAsByte<EObjectTypeQuery>>& ObjectTypes,
-		const TArray<AActor*>& IgnoreActors,
-		TMap<TObjectKey<USceneComponent>, FVector>& PreviousTraceStartByComponent,
-		TMap<TObjectKey<USceneComponent>, FVector>& PreviousTraceEndByComponent,
-		TArray<FHitResult>& OutHits,
-		int32& OutBridgeTraceCount,
-		int32& OutDirectHitCount,
-		int32& OutBridgeHitCount)
-	{
-		OutBridgeTraceCount = 0;
-		OutDirectHitCount = 0;
-		OutBridgeHitCount = 0;
-
-		TArray<FHitResult> DirectHits;
-		AppendTraceHits(
-			WorldContextObject,
-			CurrentTraceStart,
-			CurrentTraceEnd,
-			ObjectTypes,
-			IgnoreActors,
-			DirectHits);
-		OutDirectHitCount = DirectHits.Num();
-		OutHits.Append(DirectHits);
-
-		if (!TraceComponent)
-		{
-			return;
-		}
-
-		const TObjectKey<USceneComponent> ComponentKey(TraceComponent);
-		const FVector* PreviousTraceStart = PreviousTraceStartByComponent.Find(ComponentKey);
-		const FVector* PreviousTraceEnd = PreviousTraceEndByComponent.Find(ComponentKey);
-
-		if (PreviousTraceStart && PreviousTraceEnd)
-		{
-			TArray<FHitResult> BridgeHits;
-			if (!PreviousTraceStart->Equals(CurrentTraceStart))
-			{
-				AppendTraceHits(
-					WorldContextObject,
-					*PreviousTraceStart,
-					CurrentTraceStart,
-					ObjectTypes,
-					IgnoreActors,
-					BridgeHits);
-				++OutBridgeTraceCount;
-			}
-
-			if (!PreviousTraceEnd->Equals(CurrentTraceEnd))
-			{
-				AppendTraceHits(
-					WorldContextObject,
-					*PreviousTraceEnd,
-					CurrentTraceEnd,
-					ObjectTypes,
-					IgnoreActors,
-					BridgeHits);
-				++OutBridgeTraceCount;
-			}
-
-			OutBridgeHitCount = BridgeHits.Num();
-			OutHits.Append(BridgeHits);
-		}
-
-		PreviousTraceStartByComponent.Add(ComponentKey, CurrentTraceStart);
-		PreviousTraceEndByComponent.Add(ComponentKey, CurrentTraceEnd);
-	}
-}
 
 UGA_HeavyAttack::UGA_HeavyAttack(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	InputType = EInputType::None;
 	Montage = nullptr;
 	PlayRate = 0.f;
@@ -161,37 +47,49 @@ bool UGA_HeavyAttack::CanActivateAbility(const FGameplayAbilitySpecHandle Handle
 		return false;
 	}
 
-	return GetAvatarActorFromActorInfo() != nullptr;
+	// 先过 GAS 的通用限制，再从本次激活的角色读取装备状态。
+	return UAOWeaponManagerComponent::FindEquippedWeapon(ActorInfo ? ActorInfo->AvatarActor.Get() : nullptr) != nullptr;
 }
 
 void UGA_HeavyAttack::ActivateAbility(const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo,
 	const FGameplayEventData* TriggerEventData)
 {
-	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
-
+	// 能力实例会复用。先清空上次的蒙太奇引用，避免这次提前取消时又去移除上次的战斗窗口标签。
+	Montage = nullptr;
+	UAOWeaponInstance* EquippedWeapon = UAOWeaponManagerComponent::FindEquippedWeapon(ActorInfo ? ActorInfo->AvatarActor.Get() : nullptr);
+	const FHeavyAttackTargetData* AttackData = nullptr;
 	if (TriggerEventData)
 	{
 		for (const TSharedPtr<FGameplayAbilityTargetData>& Data : TriggerEventData->TargetData.Data)
 		{
 			if (Data.IsValid() && Data->GetScriptStruct() == FHeavyAttackTargetData::StaticStruct())
 			{
-				FHeavyAttackTargetData* HeavyAttackData = static_cast<FHeavyAttackTargetData*>(Data.Get());
-				InputTag = HeavyAttackData->InputTag;
-				InputType = HeavyAttackData->InputType;
-				Montage = HeavyAttackData->Montage.Get();
-				PlayRate = HeavyAttackData->PlayRate;
-				StartSection = HeavyAttackData->StartSection;
-				StartTime = HeavyAttackData->StartTime;
-				WeaponInstance = HeavyAttackData->DataWeaponInstance;
+				AttackData = static_cast<const FHeavyAttackTargetData*>(Data.Get());
 				break;
 			}
 		}
 	}
 
-	if (!WaitCombatHit && WeaponInstance.IsValid())
+	// 输入到激活之间可能已经换武器。旧武器的动作和命中窗口都不能接到新装备上。
+	if (!EquippedWeapon || !AttackData || !AttackData->Montage || AttackData->DataWeaponInstance.Get() != EquippedWeapon)
 	{
-		WaitCombatHit = UAT_WaitHeavyAttackCombatHit::WaitCombatHit(this, const_cast<UAOWeaponInstance*>(WeaponInstance.Get()));
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
+	InputTag = AttackData->InputTag;
+	InputType = AttackData->InputType;
+	Montage = AttackData->Montage.Get();
+	PlayRate = AttackData->PlayRate;
+	StartSection = AttackData->StartSection;
+	StartTime = AttackData->StartTime;
+
+	// 命中检测和随后的转向、蒙太奇都由这次有效的武器攻击启动。
+	if (!WaitCombatHit)
+	{
+		WaitCombatHit = UAT_WaitHeavyAttackCombatHit::WaitCombatHit(this, EquippedWeapon);
 		WaitCombatHit->ReadyForActivation();
 	}
 
@@ -342,6 +240,13 @@ void UGA_HeavyAttack::GetCombatWindowTagsFromMontage(UAnimMontage* InMontage, TA
 void UGA_HeavyAttack::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
 {
+	// 动画任务可能在取消通知中先结束能力，GAS 随后还会请求结束。已结束或正在结束时跳过重复清理。
+	// 有效请求负责释放本次重击的命中窗口和转向任务。
+	if (!IsActive() || !IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+
 	ClearCombatTags();
 
 	if (MovementInputTask)
@@ -362,6 +267,9 @@ void UGA_HeavyAttack::EndAbility(const FGameplayAbilitySpecHandle Handle, const 
 		WaitCombatHit = nullptr;
 	}
 
+	// 动画任务仍由能力系统在结束时停止，角色常驻的能力实例不再持有这次动作。
+	MontageTask = nullptr;
+	Montage = nullptr;
 	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }
 
@@ -400,7 +308,6 @@ void UGA_HeavyAttack::SetCharacterRotationToAttackDirection()
 UAT_WaitHeavyAttackCombatHit::UAT_WaitHeavyAttackCombatHit(const FObjectInitializer& ObjectInitializer)
 {
 	Weapon = nullptr;
-	bTickingTask = true;
 	HitResultPool.Reserve(100);
 	UniqueTargetsPool.Reserve(20);
 }
@@ -417,172 +324,50 @@ UAT_WaitHeavyAttackCombatHit* UAT_WaitHeavyAttackCombatHit::WaitCombatHit(UGA_He
 void UAT_WaitHeavyAttackCombatHit::Activate()
 {
 	Super::Activate();
-	if (!Weapon.IsValid())
-	{
-		EndTask();
-		return;
-	}
-	HitTargetsInActiveWindow.Reset();
-	bWasHitWindowActiveLastTick = false;
-
-	for (AActor* SpawnedActor : Weapon->GetSpawnedActors())
-	{
-		for (const UActorComponent* Component : SpawnedActor->GetComponents())
-		{
-			if (const UStaticMeshComponent* StaticMeshComponent = Cast<UStaticMeshComponent>(Component))
-			{
-				CacheStaticMeshComponents.AddUnique(const_cast<UStaticMeshComponent*>(StaticMeshComponent));
-			}
-			if (const USkeletalMeshComponent* SkeletalMeshComponent = Cast<USkeletalMeshComponent>(Component))
-			{
-				CacheSkeletalMeshComponents.AddUnique(const_cast<USkeletalMeshComponent*>(SkeletalMeshComponent));
-			}
-		}
-	}
-
-	UE_LOG(
-		LogAegisOdysseyCombatTrace,
-		Warning,
-		TEXT("[CombatTrace][Heavy] Activate. Ability=%s StaticMeshes=%d SkeletalMeshes=%d"),
-		*GetNameSafe(HeavyAttack.Get()),
-		CacheStaticMeshComponents.Num(),
-		CacheSkeletalMeshComponents.Num());
-}
-
-void UAT_WaitHeavyAttackCombatHit::TickTask(float DeltaTime)
-{
-	Super::TickTask(DeltaTime);
-
-	if (!Weapon.IsValid() || !AbilitySystemComponent.IsValid() || !HeavyAttack.IsValid())
+	// 先从本次装备建立采样网格，再接收角色动画发出的各个伤害窗口。
+	UAOAbilitySystem* ASC = Cast<UAOAbilitySystem>(AbilitySystemComponent.Get());
+	if (!Weapon.IsValid() || !ASC || !HeavyAttack.IsValid())
 	{
 		EndTask();
 		return;
 	}
 
-	const bool bIsHitWindowActive = AbilitySystemComponent->GetOwnedGameplayTags().HasTagExact(HeavyAttack->ListenAttackActionTag);
-	if (!bIsHitWindowActive)
-	{
-		if (bWasHitWindowActiveLastTick)
-		{
-			EndHitWindow();
-		}
+	WeaponTrace.Initialize(*Weapon.Get());
+	FAOMeleeWeaponTrace::BindAfterActorTick(*this, FSimpleDelegate::CreateUObject(this, &UAT_WaitHeavyAttackCombatHit::SampleHitsAfterActorTick));
+	HitWindowChangedHandle = ASC->OnMeleeWindowChanged().AddUObject(this, &UAT_WaitHeavyAttackCombatHit::OnHitWindowChanged);
 
-		bWasHitWindowActiveLastTick = false;
+	UE_LOG(LogAegisOdysseyCombatTrace, Warning, TEXT("[CombatTrace][Heavy] Activate. Ability=%s"), *GetNameSafe(HeavyAttack.Get()));
+}
+
+void UAT_WaitHeavyAttackCombatHit::SampleHitsAfterActorTick()
+{
+	// 先核对本次挥动仍由有效角色和装备执行，失去任一方就结束任务并解除帧末订阅。
+	AActor* Attacker = GetAvatarActor();
+	if (!Weapon.IsValid() || !AbilitySystemComponent.IsValid() || !HeavyAttack.IsValid() || !Attacker)
+	{
+		EndTask();
 		return;
 	}
 
-	if (!bWasHitWindowActiveLastTick)
+	// 同帧可以有两个动画窗口。每个窗口各扫一次并按自己的目标记录去重，结算打断动作时立即停止。
+	for (const TSharedPtr<FAOMeleeWeaponTrace::FHitWindow>& Window : WeaponTrace.GetActiveWindows())
 	{
-		BeginHitWindow();
+		if (!IsActive())
+		{
+			break;
+		}
+
+		HitResultPool.Reset();
+		UniqueTargetsPool.Reset();
+		FirstHitResultByTargetPool.Reset();
+		WeaponTrace.CollectHits(*Ability, *Attacker, TEXT("Heavy"), *Window, HitResultPool);
+		ProcessHitsBatch(Window->HitTargets);
 	}
-
-	bWasHitWindowActiveLastTick = true;
-
-	UE_LOG(
-		LogAegisOdysseyCombatTrace,
-		Warning,
-		TEXT("[CombatTrace][Heavy] Tick active. Ability=%s StaticMeshes=%d SkeletalMeshes=%d"),
-		*GetNameSafe(HeavyAttack.Get()),
-		CacheStaticMeshComponents.Num(),
-		CacheSkeletalMeshComponents.Num());
-
-	HitResultPool.Empty();
-	UniqueTargetsPool.Empty();
-	FirstHitResultByTargetPool.Reset();
-
-	TArray<TEnumAsByte<EObjectTypeQuery>> ObjectTypes;
-	ObjectTypes.Add(EObjectTypeQuery::ObjectTypeQuery3);
-
-	TArray<AActor*> IgnoreActors;
-	IgnoreActors.AddUnique(Ability->GetAvatarActorFromActorInfo());
-
-	for (const UStaticMeshComponent* MeshComponent : CacheStaticMeshComponents)
-	{
-		const FTransform StartLocation = MeshComponent->GetSocketTransform("LightAttackStart");
-		const FTransform EndLocation = MeshComponent->GetSocketTransform("LightAttackEnd");
-		const FVector CurrentTraceStart = StartLocation.GetLocation();
-		const FVector CurrentTraceEnd = EndLocation.GetLocation();
-
-		TArray<FHitResult> ComponentHits;
-		int32 BridgeTraceCount = 0;
-		int32 DirectHitCount = 0;
-		int32 BridgeHitCount = 0;
-		AOHeavyAttackTracePrivate::AppendContinuousTraceHits(
-			Ability,
-			MeshComponent,
-			CurrentTraceStart,
-			CurrentTraceEnd,
-			ObjectTypes,
-			IgnoreActors,
-			PreviousTraceStartByComponent,
-			PreviousTraceEndByComponent,
-			ComponentHits,
-			BridgeTraceCount,
-			DirectHitCount,
-			BridgeHitCount);
-
-		UE_LOG(
-			LogAegisOdysseyCombatTrace,
-			Warning,
-			TEXT("[CombatTrace][Heavy] StaticTrace Component=%s Start=%s End=%s DirectHits=%d BridgeTraces=%d BridgeHits=%d TotalHits=%d HitActors=%s"),
-			*GetNameSafe(MeshComponent),
-			*CurrentTraceStart.ToCompactString(),
-			*CurrentTraceEnd.ToCompactString(),
-			DirectHitCount,
-			BridgeTraceCount,
-			BridgeHitCount,
-			ComponentHits.Num(),
-			*AOHeavyAttackTracePrivate::BuildHitActorSummary(ComponentHits));
-
-		HitResultPool.Append(ComponentHits);
-	}
-
-	for (const USkeletalMeshComponent* MeshComponent : CacheSkeletalMeshComponents)
-	{
-		const FTransform StartLocation = MeshComponent->GetSocketTransform("LightAttackStart");
-		const FTransform EndLocation = MeshComponent->GetSocketTransform("LightAttackEnd");
-		const FVector CurrentTraceStart = StartLocation.GetLocation();
-		const FVector CurrentTraceEnd = EndLocation.GetLocation();
-
-		TArray<FHitResult> ComponentHits;
-		int32 BridgeTraceCount = 0;
-		int32 DirectHitCount = 0;
-		int32 BridgeHitCount = 0;
-		AOHeavyAttackTracePrivate::AppendContinuousTraceHits(
-			Ability,
-			MeshComponent,
-			CurrentTraceStart,
-			CurrentTraceEnd,
-			ObjectTypes,
-			IgnoreActors,
-			PreviousTraceStartByComponent,
-			PreviousTraceEndByComponent,
-			ComponentHits,
-			BridgeTraceCount,
-			DirectHitCount,
-			BridgeHitCount);
-
-		UE_LOG(
-			LogAegisOdysseyCombatTrace,
-			Warning,
-			TEXT("[CombatTrace][Heavy] SkeletalTrace Component=%s Start=%s End=%s DirectHits=%d BridgeTraces=%d BridgeHits=%d TotalHits=%d HitActors=%s"),
-			*GetNameSafe(MeshComponent),
-			*CurrentTraceStart.ToCompactString(),
-			*CurrentTraceEnd.ToCompactString(),
-			DirectHitCount,
-			BridgeTraceCount,
-			BridgeHitCount,
-			ComponentHits.Num(),
-			*AOHeavyAttackTracePrivate::BuildHitActorSummary(ComponentHits));
-
-		HitResultPool.Append(ComponentHits);
-	}
-
-	ProcessHitsBatch();
 }
 
-void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch()
+void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch(TSet<TObjectKey<AActor>>& WindowTargets)
 {
+	// 仅权威端结算。先把本帧对同一角色的碰撞合并，再用当前窗口的记录过滤已结算目标。
 	ENetMode NetMode = NM_Standalone;
 	if (Ability && Ability->GetWorld())
 	{
@@ -623,7 +408,7 @@ void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch()
 		TEXT("[CombatTrace][Heavy] RawHits=%d UniqueTargets=%d WindowTrackedTargets=%d Ability=%s"),
 		HitResultPool.Num(),
 		UniqueTargetsPool.Num(),
-		HitTargetsInActiveWindow.Num(),
+		WindowTargets.Num(),
 		*GetNameSafe(HeavyAttack.Get()));
 
 	TArray<TSubclassOf<UGameplayEffect>> MetaEffects;
@@ -652,13 +437,13 @@ void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch()
 
 	for (AActor* Target : UniqueTargetsPool)
 	{
-		if (!HeavyAttack.IsValid())
+		if (!IsActive() || !HeavyAttack.IsValid())
 		{
-			continue;
+			break;
 		}
 
 		const TObjectKey<AActor> TargetKey(Target);
-		if (HitTargetsInActiveWindow.Contains(TargetKey))
+		if (WindowTargets.Contains(TargetKey))
 		{
 			UE_LOG(
 				LogAegisOdysseyCombatTrace,
@@ -669,7 +454,7 @@ void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch()
 			continue;
 		}
 
-		HitTargetsInActiveWindow.Add(TargetKey);
+		WindowTargets.Add(TargetKey);
 
 		if (ICombatInterface* CombatInterface = Cast<ICombatInterface>(Target))
 		{
@@ -701,38 +486,26 @@ void UAT_WaitHeavyAttackCombatHit::ProcessHitsBatch()
 
 void UAT_WaitHeavyAttackCombatHit::OnDestroy(bool bInOwnerFinished)
 {
-	EndHitWindow();
+	// 先解除订阅再释放本次攻击的窗口。蒙太奇打断或卸武器后，迟来的通知不会改到下一次攻击。
+	if (UAOAbilitySystem* ASC = Cast<UAOAbilitySystem>(AbilitySystemComponent.Get()))
+	{
+		ASC->OnMeleeWindowChanged().Remove(HitWindowChangedHandle);
+	}
+	WeaponTrace.StopSampling(*this);
+
 	Super::OnDestroy(bInOwnerFinished);
-	CacheStaticMeshComponents.Reset();
-	CacheSkeletalMeshComponents.Reset();
-	PreviousTraceStartByComponent.Reset();
-	PreviousTraceEndByComponent.Reset();
-	FirstHitResultByTargetPool.Reset();
-	HitTargetsInActiveWindow.Reset();
 }
 
-void UAT_WaitHeavyAttackCombatHit::BeginHitWindow()
+void UAT_WaitHeavyAttackCombatHit::OnHitWindowChanged(const FAOMeleeWindowNotify& Notification)
 {
-	HitTargetsInActiveWindow.Reset();
-	PreviousTraceStartByComponent.Reset();
-	PreviousTraceEndByComponent.Reset();
-	UE_LOG(
-		LogAegisOdysseyCombatTrace,
-		Warning,
-		TEXT("[CombatTrace][Heavy] BeginHitWindow. Ability=%s"),
-		*GetNameSafe(HeavyAttack.Get()));
-}
-
-void UAT_WaitHeavyAttackCombatHit::EndHitWindow()
-{
-	HitTargetsInActiveWindow.Reset();
-	PreviousTraceStartByComponent.Reset();
-	PreviousTraceEndByComponent.Reset();
-	UE_LOG(
-		LogAegisOdysseyCombatTrace,
-		Warning,
-		TEXT("[CombatTrace][Heavy] EndHitWindow. Ability=%s"),
-		*GetNameSafe(HeavyAttack.Get()));
+	// 先按能力配置选择伤害窗口，再由共享采样处理匹配本次蒙太奇及其中具体的通知。
+	if (HeavyAttack.IsValid() && Notification.Window.GetWindowTag() == HeavyAttack->ListenAttackActionTag
+		&& WeaponTrace.UpdateWindow(*HeavyAttack.Get(), Notification))
+	{
+		UE_LOG(LogAegisOdysseyCombatTrace, Warning, TEXT("[CombatTrace][Heavy] %s. Ability=%s Window=%d"),
+			Notification.bOpening ? TEXT("BeginHitWindow") : TEXT("EndHitWindow"),
+			*HeavyAttack->GetName(), Notification.Reference.GetNotifyInstanceID());
+	}
 }
 
 UAOWeaponInstance* UGA_HeavyAttack::GetAOWeaponInstance() const

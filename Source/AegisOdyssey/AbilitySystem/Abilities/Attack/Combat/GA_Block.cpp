@@ -2,6 +2,8 @@
 
 
 #include "GA_Block.h"
+#include "AegisOdyssey/AOGameplayTags.h"
+#include "AegisOdyssey/AOStateTags.h"
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GA_Block)
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AegisOdyssey/Character/AOCharacter.h"
@@ -28,6 +30,7 @@ static const FGameplayTagContainer BlockCooldownTags(TAG_Ability_Block_Cooldown)
 UGA_Block::UGA_Block(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	ActivationPolicy = EAOAbilityActivationPolicy::WhileInputActive;
 	InputType = EInputType::None;
 	Montage = nullptr;
@@ -48,6 +51,8 @@ UGA_Block::UGA_Block(const FObjectInitializer& ObjectInitializer)
 	CooldownDuration = 0.f;
 }
 
+// 先检查父类的标签、冷却等限制，再确认调用方传入的 Avatar 有效；不读取激活后才有的实例上下文。
+// GAS 和战斗树都可能在类默认对象上预检，因此首次举防与后续举防必须使用同一份 ActorInfo 参数。
 bool UGA_Block::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags,
 	FGameplayTagContainer* OptionalRelevantTags) const
@@ -57,18 +62,31 @@ bool UGA_Block::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, cons
 		return false;
 	}
 
-	AActor* AvatarActor = GetAvatarActorFromActorInfo();
-	if (!AvatarActor)
-	{
-		return false;
-	}
+	return ActorInfo && ActorInfo->AvatarActor.IsValid();
+}
 
-	return true;}
-
+// 服务端先申请走路，再读取格挡载荷和绑定输入、攻防事件。格挡动画和已配置的效果沿原入口启动。
 void UGA_Block::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData)
 {
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
+
+	// 普通输入保留武器原本的防御规则。显式选择的策略只限制本次动作可获得的防御结果。
+	ActiveDefenseMethod = {};
+	if (ActorInfo && ActorInfo->IsNetAuthority())
+	{
+		if (UAbilitySystemComponent* ASC = ActorInfo->AbilitySystemComponent.Get())
+		{
+			ASC->AddLooseGameplayTag(AOStateTags::State_Movement_Walk, 1, EGameplayTagReplicationState::TagOnly);
+			bOwnsWalkRequest = true;
+			if (TriggerEventData && (TriggerEventData->EventTag == AOStateTags::Defense_GuardOnly
+				|| TriggerEventData->EventTag == AOStateTags::Defense_ParryAttempt))
+			{
+				ActiveDefenseMethod = TriggerEventData->EventTag;
+				ASC->AddLooseGameplayTag(ActiveDefenseMethod);
+			}
+		}
+	}
 
 	if (TriggerEventData)
 	{
@@ -140,9 +158,29 @@ void UGA_Block::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const F
 
 }
 
+// 正常松手与强制取消走同一个出口。先释放格挡自己的走路请求，再清理防御窗口、任务和效果。
 void UGA_Block::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
 {
+	// 动画任务可能在取消通知中先结束能力，GAS 随后还会请求结束。已结束或正在结束时跳过重复清理。
+	// 松手和取消都释放走路请求、任务和效果，仅取消时尝试提交冷却。
+	if (!IsActive() || !IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+	if (bOwnsWalkRequest)
+	{
+		bOwnsWalkRequest = false;
+		if (UAbilitySystemComponent* ASC = ActorInfo->AbilitySystemComponent.Get())
+		{
+			if (ActiveDefenseMethod.IsValid())
+			{
+				ASC->RemoveLooseGameplayTag(ActiveDefenseMethod);
+				ActiveDefenseMethod = {};
+			}
+			ASC->RemoveLooseGameplayTag(AOStateTags::State_Movement_Walk, 1, EGameplayTagReplicationState::TagOnly);
+		}
+	}
 	ClearCombatTags();
 	
 	if (PlayStartBlockMontageTask)
@@ -242,7 +280,7 @@ void UGA_Block::ApplyCooldown(const FGameplayAbilitySpecHandle Handle, const FGa
 	}
 	FGameplayEffectContextHandle EffectContext = MakeEffectContext(Handle, ActorInfo);
 	float Level = GetAbilityLevel(Handle, ActorInfo);
-	// 创建GE Spec
+	// 冷却由共享能力提交。没有可用效果规格时不改变本次冷却状态。
 	FGameplayEffectSpecHandle SpecHandle = MakeOutgoingGameplayEffectSpec(CooldownGE->GetClass(), Level);
 	if (!SpecHandle.Data.IsValid())
 	{
@@ -276,17 +314,34 @@ void UGA_Block::OnMontageCompleted()
 
 void UGA_Block::OnMontageBlendedOut()
 {
-	//EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+	// 混出期间还会收到完成或中断回调，在那些出口统一清理动作。
 }
 
+// 主动防御失去播放权时立即撤销策略和步态，避免动作已停而仍在减伤。
 void UGA_Block::OnMontageInterrupted()
 {
-	//EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+	if (ActiveDefenseMethod.IsValid())
+	{
+		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+	}
 }
 
+// 主动防御失去播放权时立即撤销策略和步态，避免动作已停而仍在减伤。
 void UGA_Block::OnMontageCancelled()
 {
-	//EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+	if (ActiveDefenseMethod.IsValid())
+	{
+		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+	}
+}
+
+// 与松键共用收招，只允许活动中的能力开始一次；收招被中断时由能力取消路径清理。
+void UGA_Block::ReleaseDefense()
+{
+	if (IsActive() && !PlayEndBlockMontageTask)
+	{
+		OnInputReleased(0.0f);
+	}
 }
 
 void UGA_Block::OnInputReleased(float TimeHeld)
@@ -540,6 +595,7 @@ void UGA_Block::PlayLoopBlockAnimation()
 	
 }
 
+// 优先处理无收招资源的出口，再结束原播放任务，将剩余生命周期交给收招蒙太奇。
 void UGA_Block::PlayEndBlockAnimation()
 {
 	const FGameplayAbilityActorInfo* ActorInfo = GetCurrentActorInfo();
@@ -556,6 +612,7 @@ void UGA_Block::PlayEndBlockAnimation()
 	if (!EndBlockMontage)
 	{
 		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+		return;
 	}
 	if (PlayLoopBlockMontageTask)
 	{

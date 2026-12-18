@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "AegisOdyssey/SkillSystem/Components/AOSkillComponent.h"
-#include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryUI.h"
+#include "AegisOdyssey/UI/Common/Inventory/AOInventorySlotBase.h"
 #include "AOSkillSlotUI.generated.h"
 
 class UAOInventoryComponent;
@@ -16,7 +16,7 @@ class UTextBlock;
 class UMVVM_HUD;
 
 UCLASS(Abstract, Blueprintable)
-class AEGISODYSSEY_API UAOSkillSlotUI : public UAOInventoryUI
+class AEGISODYSSEY_API UAOSkillSlotUI : public UAOInventorySlotBase
 {
 	GENERATED_BODY()
 
@@ -27,12 +27,14 @@ public:
 	UMVVM_HUD* GetMainHUDViewModel() const;
 
 	UFUNCTION(BlueprintCallable, Category = "AO|Skill UI")
+	// 绑定技能的来源物品，同时让选择和显示都指向这次收到的技能格。
 	void SetSkillSlotData(const FAOSkillSlotViewData& InSkillSlotViewData);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|Skill UI")
 	void SetObservedSlotIndex(int32 InObservedSlotIndex);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|Skill UI|DragDrop")
+	// 为蓝图保留原绑定入口，来源库存由公共物品格持有。
 	void SetSourceContainer(UAOInventoryComponent* InSourceContainer);
 
 	UFUNCTION(BlueprintCallable, Category = "AO|Skill UI")
@@ -96,6 +98,9 @@ public:
 	bool IsSkillSlotOnCooldown() const;
 
 protected:
+	// 技能装入由原有蓝图检查技能来源，不能让普通库存换格先接收任意物品。
+	virtual bool ResolveDropTargetInventorySlot(UAOInventoryComponent*& OutInventory, int32& OutIndex) const override;
+
 	virtual bool ResolveInventoryItemContextMenuRequest(
 		UAOInventoryComponent*& OutSourceInventory,
 		int32& OutSourceSlotIndex,
@@ -115,8 +120,6 @@ protected:
 	UPROPERTY(BlueprintReadWrite, meta = (BindWidgetOptional))
 	TObjectPtr<UTextBlock> SkillNameText = nullptr;
 
-	UPROPERTY(BlueprintReadWrite, Category = "AO|Skill UI")
-	int32 Index = INDEX_NONE;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Skill UI")
 	int32 ObservedSlotIndex = INDEX_NONE;
@@ -124,8 +127,6 @@ protected:
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Skill UI")
 	FAOSkillSlotViewData SkillSlotViewData;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AO|Skill UI|DragDrop")
-	TObjectPtr<UAOInventoryComponent> SourceContainer = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Skill UI")
 	FText InputDisplayText;

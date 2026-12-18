@@ -1,11 +1,15 @@
 #include "STT_TriggerSkillSlotCommand.h"
 
 #include "AIController.h"
+#include "AegisOdyssey/SkillSystem/Core/AOSkillInstance.h"
+#include "AegisOdyssey/StateTree/AI/Enemies/AOAILogicStateTreeComponentBase.h"
 #include "GameFramework/Pawn.h"
 #include "StateTreeExecutionContext.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STT_TriggerSkillSlotCommand)
 
+// 找到行为操作的角色和技能槽，AI 状态获准尝试时才取走已接收请求。
+// 输入成功传递后，只按配好的等待模式控制任务状态，技能结果由 GAS 单独观察。
 EStateTreeRunStatus FSTT_TriggerSkillSlotCommand::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -26,7 +30,7 @@ EStateTreeRunStatus FSTT_TriggerSkillSlotCommand::EnterState(FStateTreeExecution
 		return EStateTreeRunStatus::Failed;
 	}
 
-	const int32 ResolvedSlotIndex = ResolveSlotIndex(*InstanceData.SkillComponent, InstanceData);
+	const int32 ResolvedSlotIndex = ResolveSlotIndex(*CommandTarget, *InstanceData.SkillComponent, InstanceData);
 	if (ResolvedSlotIndex == INDEX_NONE)
 	{
 		return EStateTreeRunStatus::Failed;
@@ -97,8 +101,26 @@ UAOSkillComponent* FSTT_TriggerSkillSlotCommand::ResolveSkillComponent(AActor* C
 	return UAOSkillComponent::FindSkillComponent(CommandTarget);
 }
 
-int32 FSTT_TriggerSkillSlotCommand::ResolveSlotIndex(const UAOSkillComponent& SkillComponent, const FInstanceDataType& InstanceData) const
+// AI 分支取出这次要处理的请求，按技能实例重新定位装配位置。
+// 固定槽位和输入标签仍承担现有显式命令，供原有技能树使用。
+int32 FSTT_TriggerSkillSlotCommand::ResolveSlotIndex(AActor& CommandTarget, const UAOSkillComponent& SkillComponent, const FInstanceDataType& InstanceData) const
 {
+	if (InstanceData.DecisionIntentTag.IsValid())
+	{
+		UAOAILogicStateTreeComponentBase* Behavior = CommandTarget.FindComponentByClass<UAOAILogicStateTreeComponentBase>();
+		FAOAISkillRequest Request;
+		if (!Behavior || !Behavior->TakeSkillRequest(InstanceData.DecisionIntentTag, Request))
+		{
+			return INDEX_NONE;
+		}
+
+		const UAOSkillInstance* Skill = Request.SkillInstance.Get();
+		return Skill ? SkillComponent.GetSkillSlots().IndexOfByPredicate([Skill](const FAOSkillSlotEntry& Slot)
+		{
+			return Slot.SkillInstance == Skill;
+		}) : INDEX_NONE;
+	}
+
 	if (InstanceData.SlotIndex != INDEX_NONE)
 	{
 		return SkillComponent.IsValidSkillSlotIndex(InstanceData.SlotIndex) ? InstanceData.SlotIndex : INDEX_NONE;

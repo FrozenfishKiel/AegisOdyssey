@@ -4,6 +4,8 @@
 
 #include "AOContainerSlot.h"
 #include "AegisOdyssey/Interaction/AOInteractionSessionComponent.h"
+#include "AegisOdyssey/Inventory/InventoryInterface.h"
+#include "Components/TextBlock.h"
 #include "AegisOdyssey/Interaction/Session/AOContainerInteractionSessionModel.h"
 #include "AegisOdyssey/Interaction/Session/AOInteractionSessionModel.h"
 #include "AegisOdyssey/Player/AOPlayerController.h"
@@ -93,7 +95,13 @@ void UAOContainerUI::RebindContainerSessionModel(UAOContainerInteractionSessionM
 
 void UAOContainerUI::HandleOwningSessionChanged(UAOInteractionSessionModel* NewSessionModel)
 {
+	// 切换库存监听后向会话实际目标取标题，箱子和掉落袋均可提供。无标题控件的布局直接刷新槽位。
 	RebindContainerSessionModel(Cast<UAOContainerInteractionSessionModel>(NewSessionModel));
+	if (auto* Title = Cast<UTextBlock>(GetWidgetFromName(TEXT("TextBlock_47"))))
+	{
+		const auto* Container = BoundContainerSessionModel ? Cast<IInventoryInterface>(BoundContainerSessionModel->GetInteractableActor()) : nullptr;
+		Title->SetText(Container ? Container->GetContainerTitle() : FText::GetEmpty());
+	}
 	RefreshContainerSlots();
 }
 

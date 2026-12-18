@@ -13,7 +13,7 @@ struct FSTT_UseResolvedInventoryItemInstanceData
 {
 	GENERATED_BODY()
 
-	// 为 true 时优先消费正式提交下来的库存决策，而不是固定 UseCommand。
+	// 决定库存任务读取哪类指令。设为 true 时消费正式提交，尚无提交则让所在状态继续。
 	UPROPERTY(EditAnywhere, Category = "Config")
 	bool bPreferDecisionPendingCommand = true;
 
@@ -25,7 +25,7 @@ struct FSTT_UseResolvedInventoryItemInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config")
 	FAOAIInventoryUseCommand UseCommand;
 
-	// 本次任务是否成功触发了库存使用。
+	// 库存执行入口是否返回成功。无提交而正常完成时仍为 false。
 	UPROPERTY(EditAnywhere, Category = "Output")
 	bool bUseSucceeded = false;
 
@@ -43,13 +43,13 @@ struct AEGISODYSSEY_API FSTT_UseResolvedInventoryItem : public FStateTreeTaskCom
 
 	FSTT_UseResolvedInventoryItem() = default;
 
-	// 返回任务实例数据结构。
+	// StateTree 据此为每次进入分配独立的库存指令和执行结果。
 	virtual const UStruct* GetInstanceDataType() const override
 	{
 		return FInstanceDataType::StaticStruct();
 	}
 
-	// 进入状态时解析库存动作来源，并通过正式库存执行入口触发使用。
+	// 进入状态时按配置执行库存指令。决策尚无库存提交时允许状态树继续推进。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 
 private:

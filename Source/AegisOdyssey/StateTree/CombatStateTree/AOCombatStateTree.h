@@ -37,6 +37,7 @@ class AEGISODYSSEY_API UAOCombatStateTree : public UAOStateTreeComponentBase
 
 public:
 	UAOCombatStateTree();
+	// 将直接输入或预输入送入战斗树；格挡松手只交给能力收招，持续举防不得打断正在执行的连招。
 	virtual void CallStateTreeToSentEvent(const FGameplayTag InTargetTag,const EInputType InInputType) override;
 
 protected:

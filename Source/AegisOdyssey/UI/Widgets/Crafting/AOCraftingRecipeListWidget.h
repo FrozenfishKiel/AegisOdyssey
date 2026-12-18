@@ -118,7 +118,7 @@ private:
 	FText BuildOutputCountText() const;
 	/** 组装队列模式下的剩余数量/总数量文本。 */
 	FText BuildQueueCountText() const;
-	/** 组装队列模式下的状态文本。 */
+	/** 显示队列进度状态，区分等待开工、暂停和成品区已满。 */
 	FText BuildQueueStatusText() const;
 
 	/**
@@ -126,7 +126,7 @@ private:
 	 * 配方、材料和产物虽然来源不同，但悬浮提示最终都只认 Definition。
 	 */
 	const UAOInventoryItemDefinition* ResolveHoverTooltipItemDefinition() const;
-	/** 根据当前条目数据打开悬浮提示。 */
+	/** 显示条目的物品信息，只有能请求配方菜单的行带右键提示。 */
 	void ShowHoverTooltip(const FGeometry& InGeometry);
 	/** 关闭悬浮提示。 */
 	void HideHoverTooltip();
@@ -267,7 +267,7 @@ private:
 	UFUNCTION()
 	void HandleRecipeEntrySelected(FName InRecipeRowName);
 
-	/** 处理配方条目的右键菜单请求。 */
+	/** 选中并核对目标配方，把可用操作和产物信息交给物品菜单。 */
 	UFUNCTION()
 	void HandleRecipeEntryContextRequested(FName InRecipeRowName, FVector2D ScreenSpacePosition);
 

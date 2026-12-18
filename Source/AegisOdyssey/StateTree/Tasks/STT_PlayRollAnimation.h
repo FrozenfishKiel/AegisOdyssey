@@ -80,6 +80,7 @@ struct AEGISODYSSEY_API FSTT_PlayRollAnimation : public FStateTreeTaskCommonBase
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 在共享翻滚能力就绪时起滚，并将 AI 实际起滚的结果交还给决策。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual void StateCompleted(FStateTreeExecutionContext& Context, const EStateTreeRunStatus CompletionStatus, const FStateTreeActiveStates& CompletedActiveStates) const override;

@@ -9,7 +9,7 @@
 
 /**
  * 交互相关的静态辅助函数集合。
- * 这里不承载业务状态，只负责做交互目标解析、执行和事件数据读取。
+ * 只解析目标及会话选项，发起和计时归角色的交互组件。
  */
 UCLASS()
 class AEGISODYSSEY_API UInteractionStatics : public UBlueprintFunctionLibrary
@@ -23,18 +23,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "AO|Interaction")
 	static AActor* GetActorFromInteractableTarget(TScriptInterface<IInteractableTarget> InteractableTarget);
 
-	/** 从交互接口对象中提取组件名，供客户端把交互请求转发到服务端时复原目标。 */
-	static FName GetComponentNameFromInteractableTarget(TScriptInterface<IInteractableTarget> InteractableTarget);
+	// 旧箱子和角色背包的打开操作沿用原配置，显式标签保持原义。
+	static FGameplayTag GetContainerAction(const FInteractionOption& Option);
 
-	/** 根据 Actor 与可选组件名，在服务端重新解析交互目标。 */
+	// 按操作标识定位原始配置，列表增删或排序不改变会话对应的界面。
+	static const FInteractionOption* FindContainerAction(const TArray<FInteractionOption>& Options, FGameplayTag Action);
+
+	// 兼容旧控制器转发的组件名。指定组件已消失时返回空。
 	static TScriptInterface<IInteractableTarget> ResolveInteractableTarget(AActor* TargetActor, FName TargetComponentName);
-
-	/** 从一次命中结果中提取可交互的 Actor 或组件目标。 */
-	static void AppendInteractableTargetsFromHitResult(const FHitResult& HitResult, TArray<TScriptInterface<IInteractableTarget>>& OutInteractableTargets);
-
-	/** 按统一交互入口执行目标对象的交互逻辑。 */
-	static bool TryExecuteInteraction(TScriptInterface<IInteractableTarget> InteractableTarget, const FGameplayTag& InteractionEventTag, FGameplayEventData& Payload);
-
-	/** 从交互事件数据中解析当前被触发的交互选项索引。 */
-	static int32 GetInteractionOptionIndexFromEventData(const FGameplayEventData& Payload);
 };

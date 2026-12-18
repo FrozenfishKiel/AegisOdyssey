@@ -64,6 +64,7 @@ struct AEGISODYSSEY_API FSTT_PlayHeavyAttack : public FStateTreeTaskCommonBase
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 用当前装备的武器请求重击。装备缺失或能力未启动时，向状态树报告失败。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual void StateCompleted(FStateTreeExecutionContext& Context, const EStateTreeRunStatus CompletionStatus, const FStateTreeActiveStates& CompletedActiveStates) const override;

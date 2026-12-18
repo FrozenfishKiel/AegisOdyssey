@@ -19,6 +19,8 @@ public:
 	virtual void OnInstanceCreated(UAOInventoryItemInstance* InItemInstance) const {}
 };
 
+// 描述一类物品的语义、默认实例类型和可组合片段。目录按定义识别物品，实例从定义读取配置。
+// 角色持有多少份由库存槽记录，使用者的属性由能力系统记录。
 UCLASS(BlueprintType, Blueprintable)
 class AEGISODYSSEY_API UAOInventoryItemDefinition : public UObject
 {

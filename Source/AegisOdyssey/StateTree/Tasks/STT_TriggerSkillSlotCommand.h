@@ -12,11 +12,15 @@ struct FSTT_TriggerSkillSlotCommandInstanceData
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "优先使用的技能槽索引。大于等于 0 时，Task 会直接按槽位执行。"))
+	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "固定命令的技能槽索引。未配置决策意图且索引大于等于 0 时使用。"))
 	int32 SlotIndex = INDEX_NONE;
 
-	UPROPERTY(EditAnywhere, Category = "Config", meta = (Categories = "InputTag", ToolTip = "可选的技能槽输入标签。仅当 SlotIndex 无效时才会用它反查槽位。"))
+	UPROPERTY(EditAnywhere, Category = "Config", meta = (Categories = "InputTag", ToolTip = "固定命令的技能槽输入标签。未配置决策意图及槽索引时使用。"))
 	FGameplayTag SkillSlotInputTag;
+
+	// AI 分支负责处理的意图。配置后，从行为侧取该意图的技能实例并查找当前槽位。
+	UPROPERTY(EditAnywhere, Category = "Config")
+	FGameplayTag DecisionIntentTag;
 
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "本次要向技能槽执行层注入的输入语义。"))
 	TEnumAsByte<EInputType> InputType = EInputType::Trigger;
@@ -27,6 +31,7 @@ struct FSTT_TriggerSkillSlotCommandInstanceData
 	UPROPERTY(EditAnywhere, Category = "Config", meta = (ToolTip = "仅用于 WaitFixedDuration。Task 只在固定时长后结束，不观察技能生命周期。", ClampMin = "0.0", UIMin = "0.0"))
 	float FixedWaitSeconds = 0.25f;
 
+	// 是否把输入交给技能执行入口，供树判断任务本身是否完成交接。
 	UPROPERTY(EditAnywhere, Category = "Output")
 	bool bCommandAccepted = false;
 
@@ -54,12 +59,14 @@ struct AEGISODYSSEY_API FSTT_TriggerSkillSlotCommand : public FStateTreeTaskComm
 		return FInstanceDataType::StaticStruct();
 	}
 
+	// 状态获准运行后转交槽位输入。AI 分支会从收件数据解析该次技能的槽位。
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
 
 private:
 	AActor* ResolveCommandTarget(const FStateTreeExecutionContext& Context) const;
 	UAOSkillComponent* ResolveSkillComponent(AActor* CommandTarget) const;
-	int32 ResolveSlotIndex(const UAOSkillComponent& SkillComponent, const FInstanceDataType& InstanceData) const;
+	// 解析配置槽位，或者根据收到的技能实例找到当前仍然装配的槽位。
+	int32 ResolveSlotIndex(AActor& CommandTarget, const UAOSkillComponent& SkillComponent, const FInstanceDataType& InstanceData) const;
 	float GetCurrentWorldTimeSeconds(const FStateTreeExecutionContext& Context) const;
 };

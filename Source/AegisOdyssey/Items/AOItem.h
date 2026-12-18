@@ -21,6 +21,10 @@ class AEGISODYSSEY_API AAOItem : public AActor, public IInteractableTarget, publ
 public:
 	AAOItem();
 
+	// 该世界拾取物是否属于野外采集资源。由资源蓝图标记，队员据此区分野生植物和普通掉落物。
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="AO|Item")
+	bool bForageable = false;
+
 	void SetStaticInventory(const FInventoryPickUp& InStaticInventory) { StaticInventory = InStaticInventory; }
 	void SetInteractionText(const FText& InInteractionText) { Option.Text = InInteractionText; }
 
@@ -48,13 +52,13 @@ protected:
 public:
 	virtual void Tick(float DeltaTime) override;
 
-	/** 收集当前物品对外暴露的交互选项。 */
+	/** 返回本物品的拾取操作及整批入包的当前可用性。 */
 	virtual void GatherInteractionOptions(FInteractionOptionBuilder& OptionBuilder) override;
 
 	/** 在执行交互前补充事件数据上下文。 */
 	virtual void CustomizeInteractionEventData(const FGameplayTag& InteractionEventTag, FGameplayEventData& InOutEventData) override;
 
-	/** 执行一次统一交互，拾取物品时由这里落到库存系统。 */
+	/** 将拾取交给角色库存处理，只有整批入库成功后才移除场景物。 */
 	virtual bool ExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData) override;
 
 	/** 返回当前物品可提供的拾取库存数据。 */
@@ -68,4 +72,7 @@ protected:
 	/** 该物品被拾取时写入库存系统的静态数据。 */
 	UPROPERTY(EditAnywhere, Category = "AO|Interaction")
 	FInventoryPickUp StaticInventory;
+
+private:
+	bool bPickupClaimed = false;
 };

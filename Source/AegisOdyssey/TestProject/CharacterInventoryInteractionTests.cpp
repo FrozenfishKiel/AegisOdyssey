@@ -112,6 +112,7 @@ bool FCharacterInventoryInteractionHasInteractionBoundsTest::RunTest(const FStri
 
 bool FAliveEnemyCharacterInventoryInteractionDeniedTest::RunTest(const FString& Parameters)
 {
+	// 在独立的敌人身上注册属性集，先确认角色读到满血，再检查背包权限。
 	(void)Parameters;
 
 	AAOEnemy* AliveEnemy = NewObject<AAOEnemy>(GetTransientPackage());
@@ -128,8 +129,13 @@ bool FAliveEnemyCharacterInventoryInteractionDeniedTest::RunTest(const FString& 
 		return false;
 	}
 
-	HealthSet->SetMaxHealth(100.0f);
-	HealthSet->SetHealth(100.0f);
+	// 这里没有世界和已注册的 GAS 组件。用属性集初始化接口同时设置基础值和当前值，
+	// 避免运行时修改被未绑定的效果容器拒绝，导致满血用例实际读取默认的零血。
+	HealthSet->InitMaxHealth(100.0f);
+	HealthSet->InitHealth(100.0f);
+	const UAbilitySystemComponent* AbilitySystem = AliveEnemy->GetAbilitySystemComponent();
+	TestEqual(TEXT("Alive enemy max health"), AbilitySystem->GetNumericAttribute(UAOHealthAttributeSet::GetMaxHealthAttribute()), 100.0f);
+	TestEqual(TEXT("Alive enemy health"), AbilitySystem->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()), 100.0f);
 
 	TestFalse(
 		TEXT("Alive enemies should not expose formal inventory-container access."),
@@ -140,6 +146,7 @@ bool FAliveEnemyCharacterInventoryInteractionDeniedTest::RunTest(const FString& 
 
 bool FDeadEnemyCharacterInventoryInteractionAllowedTest::RunTest(const FString& Parameters)
 {
+	// 在另一个角色上从存活切到死亡，逐次回读生命值，确保权限随同一背包的主人状态更新。
 	(void)Parameters;
 
 	AAOEnemy* DeadEnemy = NewObject<AAOEnemy>(GetTransientPackage());
@@ -156,12 +163,23 @@ bool FDeadEnemyCharacterInventoryInteractionAllowedTest::RunTest(const FString& 
 		return false;
 	}
 
-	HealthSet->SetMaxHealth(100.0f);
-	HealthSet->SetHealth(0.0f);
+	HealthSet->InitMaxHealth(100.0f);
+	HealthSet->InitHealth(1.0f);
+	const UAbilitySystemComponent* AbilitySystem = DeadEnemy->GetAbilitySystemComponent();
+	TestEqual(TEXT("Enemy health before death"), AbilitySystem->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()), 1.0f);
+	TestFalse(TEXT("A living enemy with one health must keep its inventory closed."), DeadEnemy->CanOpenInventoryAsContainer());
+
+	HealthSet->InitHealth(0.0f);
+	TestEqual(TEXT("Enemy health after death"), AbilitySystem->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()), 0.0f);
 
 	TestTrue(
 		TEXT("Dead characters should allow inventory-container access before actor destruction."),
 		DeadEnemy->CanOpenInventoryAsContainer());
+
+	// 再次有生命值后，原目标也不能沿用死亡时的资格。
+	HealthSet->InitHealth(1.0f);
+	TestEqual(TEXT("Enemy health after recovery"), AbilitySystem->GetNumericAttribute(UAOHealthAttributeSet::GetHealthAttribute()), 1.0f);
+	TestFalse(TEXT("Restoring health must revoke inventory access."), DeadEnemy->CanOpenInventoryAsContainer());
 
 	return true;
 }

@@ -27,6 +27,14 @@ void UAOSkillSlotUI::NativeConstruct()
 	RefreshSkillSlotDisplay();
 }
 
+bool UAOSkillSlotUI::ResolveDropTargetInventorySlot(UAOInventoryComponent*& OutInventory, int32& OutIndex) const
+{
+	// 不提供通用交换落点，让拖放继续进入原有技能装入检查。选择和丢弃仍由物品格父类处理。
+	OutInventory = nullptr;
+	OutIndex = INDEX_NONE;
+	return false;
+}
+
 bool UAOSkillSlotUI::ResolveInventoryItemContextMenuRequest(
 	UAOInventoryComponent*& OutSourceInventory,
 	int32& OutSourceSlotIndex,
@@ -148,8 +156,10 @@ bool UAOSkillSlotUI::RequestEquipDraggedItemToThisSkillSlot(UAOInventoryItemInst
 
 void UAOSkillSlotUI::SetSkillSlotData(const FAOSkillSlotViewData& InSkillSlotViewData)
 {
+	// 先对齐格号和物品，再刷新冷却与输入提示。非物品授予的技能没有来源实例，自然不会提供丢弃。
 	SkillSlotViewData = InSkillSlotViewData;
 	SetObservedSlotIndex(InSkillSlotViewData.SlotIndex);
+	SetSlotContext(ObservedSlotIndex, SourceContainer, InSkillSlotViewData.SourceItemInstance);
 	RefreshSkillSlotDisplay();
 }
 
@@ -161,7 +171,8 @@ void UAOSkillSlotUI::SetObservedSlotIndex(int32 InObservedSlotIndex)
 
 void UAOSkillSlotUI::SetSourceContainer(UAOInventoryComponent* InSourceContainer)
 {
-	SourceContainer = InSourceContainer;
+	// 蓝图可能在技能数据之后才设置来源。重新绑定时沿用当前技能，清除上一个库存的勾选。
+	SetSlotContext(ObservedSlotIndex, InSourceContainer, SkillSlotViewData.SourceItemInstance);
 }
 
 void UAOSkillSlotUI::SetInputDisplayText(const FText& InInputDisplayText)

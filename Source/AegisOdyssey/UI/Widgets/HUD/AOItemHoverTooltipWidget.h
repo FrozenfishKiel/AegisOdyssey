@@ -8,7 +8,6 @@ class UBorder;
 class UHorizontalBox;
 class UImage;
 class UTextBlock;
-class UVerticalBox;
 class UMVVM_ItemHoverTooltip;
 
 // HUD 上全局唯一的物品悬浮信息框 Widget。
@@ -31,6 +30,7 @@ public:
 	UMVVM_ItemHoverTooltip* GetTooltipViewModel() const { return TooltipViewModel; }
 
 protected:
+	// 将蓝图卡片接入悬停快照，初始化时没有物品就保持隐藏。
 	virtual void NativeOnInitialized() override;
 	virtual void NativeDestruct() override;
 	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
@@ -41,8 +41,8 @@ protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "AO|Item Tooltip")
 	void OnTooltipViewModelSet(UMVVM_ItemHoverTooltip* InViewModel);
 
+	// 更新内容并恢复可见性，再按本次实际尺寸定位。来源离开时淡出。
 	void RefreshDisplay();
-	void BuildDefaultWidgetTreeIfNeeded();
 
 protected:
 	UPROPERTY(Transient, meta = (BindWidgetOptional))
@@ -56,6 +56,10 @@ protected:
 
 	UPROPERTY(Transient, meta = (BindWidgetOptional))
 	TObjectPtr<UTextBlock> ItemDescriptionText = nullptr;
+
+	// 右键操作提示行。蓝图提供图标和文案，切换来源时按快照折叠，避免只读物品留下空行。
+	UPROPERTY(Transient, meta = (BindWidgetOptional))
+	TObjectPtr<UHorizontalBox> ContextHint = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Item Tooltip", meta = (AllowPrivateAccess = "true"))
 	TObjectPtr<UMVVM_ItemHoverTooltip> TooltipViewModel = nullptr;
@@ -78,12 +82,9 @@ private:
 	void BeginFadeIn();
 	void BeginFadeOut();
 	void ApplyAnimatedOpacity(float InOpacity);
+	// 同步当前物品的图文与可用操作，缺失的内容不占版面。
 	void RefreshHeaderFromViewModel();
 	float ResolveActiveFadeDuration() const;
-
-	// 把悬浮进入时记录的屏幕绝对坐标，转换成玩家屏幕根 Widget 的本地坐标。
-	// 当前方案里 Tooltip 弹出后不跟随鼠标，因此这里只在显示刷新时解一次位置。
-	FVector2D ResolveTooltipCanvasPosition() const;
 
 private:
 	enum class ETooltipFadeState : uint8

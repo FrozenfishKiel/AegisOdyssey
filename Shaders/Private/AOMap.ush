@@ -1,0 +1,138 @@
+#pragma once
+
+// 按世界位置为平整表面做小幅明度变化。先取同一格四角的值再平滑过渡，平移和缩放时细节跟着地表走。
+float AOMapVariation(float2 Position)
+{
+	float2 Cell = floor(Position);
+	float2 Blend = smoothstep(0., 1., frac(Position));
+	float4 X = frac((Cell.x + float4(0.,1.,0.,1.)) * .1031);
+	float4 Y = frac((Cell.y + float4(0.,0.,1.,1.)) * .11369);
+	float4 V = frac((X + Y) * (X * Y + 31.32) * 13.47);
+	return lerp(lerp(V.x,V.y,Blend.x), lerp(V.z,V.w,Blend.x), Blend.y) - .5;
+}
+
+// 取景颜色决定地物本色。压缩过亮的白模，保留林木、土路和水面原有的色相差异，暗部留出纹理层次。
+float3 AOMapColor(float3 Base)
+{
+	float Bright = max(Base.r, max(Base.g, Base.b));
+	float Chroma = Bright - min(Base.r, min(Base.g, Base.b));
+	float Neutral = 1. - smoothstep(.018, .16, Chroma / max(Bright,.001));
+	float3 Color = max(Base, 0.) / (1.02 + Bright * 1.09);
+	// 同为灰色的地面和石块仍按原亮度区分，白模保留中性色，给浅色标记留出对比。
+	float3 Gray = lerp(float3(.027,.04,.056),float3(.196,.239,.222),smoothstep(.015,.85,Bright));
+	return lerp(Color, Gray, Neutral) + float3(.009,.014,.019);
+}
+
+// 沿圆周绘制物品格风格的中性深边和两道细线。以 HUD 布局单位控制厚度，以屏幕像素平滑边缘。
+// 刻度收在环内，转向时只旋转玩家箭头，四个方向都没有伸出圆外的装饰。
+float3 AOMapBezel(float3 Ground, float2 Offset, float Radius, float Pixel)
+{
+	float Inset = (.5 - Radius) * 228.;
+	float AA = max(.32, Pixel * 114.);
+	float2 Axis = Offset / max(.001, Radius);
+	float Light = .5 - dot(Axis,float2(.3,.4));
+	float Silver = lerp(.19,.78,Light);
+	float Metal = lerp(.023,.087,Light);
+	Metal += Silver * .76 * (1. - smoothstep(.15,.34 + AA,abs(Inset - 1.32)));
+	Metal += .52 * (.54 + Light * .46) * (1. - smoothstep(.18,.46 + AA,abs(Inset - 5.45)));
+	// 方向刻度通过四重旋转对称的圆周坐标定位，外轮廓始终保持正圆。
+	float Tick = 1. - smoothstep(1.3,1.3 + AA,min(abs(Offset.x),abs(Offset.y)) * 228.);
+	Metal = lerp(Metal, .88, Tick * (1. - smoothstep(.75,1.3 + AA,abs(Inset-3.36))));
+	return lerp(Metal.xxx,Ground,smoothstep(7. - AA,7. + AA,Inset));
+}
+
+// 在一个地表采样位置同时还原颜色、坡向和接触阴影。先在各自高度上着色，再合并到屏幕像素，减少叶片覆盖地面时的明暗跳动。
+float3 AOMapSurface(Texture2D Terrain, SamplerState TerrainSampler, float2 Tex, float2 D, float Reach, float Detail, bool RoundMap)
+{
+	float4 Mid = Texture2DSampleLevel(Terrain, TerrainSampler, Tex, 0);
+	float4 N = Texture2DSampleLevel(Terrain, TerrainSampler, Tex - float2(0,D.y), 0);
+	float4 S = Texture2DSampleLevel(Terrain, TerrainSampler, Tex + float2(0,D.y), 0);
+	float4 W = Texture2DSampleLevel(Terrain, TerrainSampler, Tex - float2(D.x,0), 0);
+	float4 E = Texture2DSampleLevel(Terrain, TerrainSampler, Tex + float2(D.x,0), 0);
+	float4 Rise = (Mid.a - float4(N.a,S.a,W.a,E.a)) / (100. * Reach);
+	float2 Slope = (Rise.zx - Rise.wy) * .5;
+	float Grade = length(Slope);
+	float3 Normal = normalize(float3(Slope,1.));
+	float Facing = dot(Normal,float3(-.53,-.55,.64));
+	float Occlusion = dot(saturate((Rise - .34) * .62), .25);
+
+	float3 Base;
+	if (RoundMap)
+	{
+		// 复用坡向四邻的颜色找路肩和树冠边缘。只增强各通道已有的局部反差，限制增幅且不越过邻域极值，避免亮边和黑圈。
+		Base = Mid.rgb;
+		float3 Low = min(min(N.rgb,S.rgb),min(W.rgb,E.rgb));
+		float3 High = max(max(N.rgb,S.rgb),max(W.rgb,E.rgb));
+		float3 Difference = Base - (N.rgb + S.rgb + W.rgb + E.rgb) * .25;
+		float3 Limit = Base * .36 + .004;
+		Base = clamp(Base + clamp(Difference * .86, -Limit, Limit), min(Base,Low), max(Base,High));
+	}
+	else
+	{
+		// 全屏地图保留原有的地表混色。邻近表面高差越大，权重越低，避免树冠与下方路面糊成一片。
+		float4 Weight = saturate(1. - abs(Rise) * 1.45);
+		float3 Near = N.rgb * Weight.x + S.rgb * Weight.y + W.rgb * Weight.z + E.rgb * Weight.w;
+		Base = (Mid.rgb * 5. + Near) / (5. + dot(Weight, 1.));
+	}
+	float3 Color = AOMapColor(Base);
+	float Rock = smoothstep(.64,1.4,Grade) * (1. - smoothstep(2.,5.,Grade));
+	Color = lerp(Color, float3(.145,.149,.163), Rock * .33);
+	Color *= 1. + Detail;
+
+	// 只在西北侧紧邻高物时加深接触阴影，避免把树冠和小石块的形状重复投到路上。
+	float Blocker = Texture2DSampleLevel(Terrain, TerrainSampler, Tex - D * float2(.69,.72), 0).a;
+	float Shadow = smoothstep(.54,1.82,(Mid.a - Blocker) / (100. * Reach)) * .34;
+	float Sun = smoothstep(-.43,1.,Facing);
+	Color *= lerp(float3(.19,.29,.42),float3(1.17,1.15,1.10),Sun);
+	Color *= (1. - Occlusion * .73) * (1. - Shadow * float3(1.,.91,.76));
+	return Color;
+}
+
+// 大小地图各自取景。MapWindow.xy 是视图中心在缓存中的 UV，z 为采样比例，MapMeters 是世界中心与垂直跨度（米）。
+// 按屏幕宽高比换算每米的纹理跨度，避免同一块岩壁在宽屏上被横向拉长。
+float4 AODrawMap(Texture2D Terrain, SamplerState TerrainSampler, float2 UV, float3 MapWindow, float3 MapMeters)
+{
+	float2 Pixel = max(float2(abs(ddx(UV.x)), abs(ddy(UV.y))), .000001);
+	float2 P = UV - .5;
+	// HUD 传入负的采样比例，全屏传入正值。取绝对值后，两者都能在缓存内移动而不改变外形。
+	bool RoundMap = MapWindow.z < 0.;
+	MapWindow.z = abs(MapWindow.z);
+	float Radius = length(P);
+	float Opacity = RoundMap ? saturate((.5 - Radius) / Pixel.y + .5) : 1.;
+	float2 Tex = MapWindow.xy + P * MapWindow.z;
+	float PixelMeters = MapMeters.z * Pixel.y;
+	float2 PerMeter = MapWindow.z * Pixel / PixelMeters;
+	float2 World = MapMeters.xy + P * PixelMeters / Pixel;
+
+	// HUD 的细颗粒每格从四个屏幕像素缩到两个时逐渐淡出，避免移动中盖过真实地物边界。
+	float Grain = RoundMap ? 1. - smoothstep(.25,.5,PixelMeters * 2.21) : 1.;
+	float Detail = AOMapVariation(World * .31) * .31 + AOMapVariation(World * 2.21) * .22 * Grain;
+	// 在同一米制尺度计算坡向和局部遮蔽。半精度深度以厘米记录，放大时仍需跨过足够距离取样。
+	float Reach = max(.42, PixelMeters);
+	float2 D = Reach * PerMeter;
+	float3 Color = 0.;
+	[branch] if (RoundMap)
+	{
+		// 中心贡献约三分之一，四个象限各取一处地表。比均匀平均更能保留细枝，也让移动时的投影变化平缓。
+		float2 Q = Pixel * MapWindow.z * .29;
+		float2 R = float2(Q.x,-Q.y);
+		Color = AOMapSurface(Terrain,TerrainSampler,Tex,D,Reach,Detail,true) * .32;
+		Color += (AOMapSurface(Terrain,TerrainSampler,Tex + Q,D,Reach,Detail,true) +
+			AOMapSurface(Terrain,TerrainSampler,Tex - Q,D,Reach,Detail,true) +
+			AOMapSurface(Terrain,TerrainSampler,Tex + R,D,Reach,Detail,true) +
+			AOMapSurface(Terrain,TerrainSampler,Tex - R,D,Reach,Detail,true)) * .17;
+		// 将小图上挤在中间调的路面和树影分开。三个通道使用同一增益，保留地物色相。
+		float Light = dot(Color,float3(.2126,.7152,.0722));
+		Color *= 1. + .56 * (Light - .115) / (Light + .115);
+	}
+	else
+	{
+		Color = AOMapSurface(Terrain,TerrainSampler,Tex,D,Reach,Detail,false);
+	}
+
+	// 先将圆边下的地面压暗，再叠加金属环。全屏地图沿用原来的边缘明暗，文字和标记由 Slate 单独绘制。
+	float Rim = RoundMap ? smoothstep(.38,.51,Radius) : smoothstep(.33,.54,max(abs(P.x),abs(P.y)));
+	Color *= 1. - Rim * .29;
+	if (RoundMap) Color = AOMapBezel(Color,P,Radius,Pixel.y);
+	return float4(Color, Opacity);
+}

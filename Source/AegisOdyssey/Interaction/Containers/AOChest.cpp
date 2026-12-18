@@ -3,98 +3,108 @@
 #include "AOChest.h"
 
 #include "AOContainerInventoryComponent.h"
+#include "AegisOdyssey/AOLogChannels.h"
 #include "AegisOdyssey/Interaction/AOInteractionSessionComponent.h"
 #include "AegisOdyssey/Interaction/InteractionStatics.h"
 #include "AegisOdyssey/Interaction/Session/AOContainerInteractionSessionModel.h"
 #include "AegisOdyssey/Inventory/AOInventoryComponent.h"
 #include "AegisOdyssey/Inventory/AOInventoryStatics.h"
-#include "AegisOdyssey/Player/AOPlayerController.h"
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
-#include "GameFramework/Controller.h"
+#include "GameFramework/PlayerController.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOChest)
 
 AAOChest::AAOChest()
+	: Super(TEXT("InteractionBounds"), UBoxComponent::StaticClass(), TEXT("ChestMesh"))
 {
-	PrimaryActorTick.bCanEverTick = false;
-	bReplicates = true;
-
-	InteractionBounds = CreateDefaultSubobject<UBoxComponent>(TEXT("InteractionBounds"));
-	SetRootComponent(InteractionBounds);
-
-	ChestMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ChestMesh"));
-	ChestMesh->SetupAttachment(InteractionBounds);
-
+	// 原箱子的子对象名和类型都不变，已有蓝图与场景实例的偏移、碰撞和库存设置继续生效。
+	InteractionBounds = CastChecked<UBoxComponent>(GetRootComponent());
+	ChestMesh = Appearance;
 	ChestInventory = CreateDefaultSubobject<UAOContainerInventoryComponent>(TEXT("ChestInventory"));
+}
+
+void AAOChest::BeginPlay()
+{
+	// 等容器组件按 NumSlots 建好服务端槽位，并完成箱子蓝图的 BeginPlay，再向槽位投放物资。
+	Super::BeginPlay();
+	// 未配置时沿用箱中原有的内容。客户端从库存复制取得最终数量。
+	if (!HasAuthority() || InitialContents.IsEmpty())
+	{
+		return;
+	}
+
+	// 移出清单后，本实例只尝试一次。即使库存拒绝条目，重新开箱或再次进入场景也不会触发补发。
+	// 记录失败箱子的路径，便于关卡作者检查条目和槽位数。
+	FAOInventoryReceiveBatch Batch;
+	Batch.DefinitionEntries = MoveTemp(InitialContents);
+	if (!ChestInventory->TryAddInventoryBatch(Batch))
+	{
+		UE_LOG(LogAegisOdysseyInventory, Warning, TEXT("Chest %s could not receive its initial contents."), *GetPathName());
+	}
+}
+
+FText AAOChest::GetContainerTitle() const
+{
+	// 面板读取同一份对象描述。未配置专名时使用建筑物品名，库存增减不会改变标题。
+	FInteractionOption Description;
+	DescribeBuilding(Description);
+	return Description.TargetName;
+}
+
+void AAOChest::DescribeBuilding(FInteractionOption& Option) const
+{
+	// 建筑定义提供物品图标和通用名称。单个场景箱可覆写名称，操作动词不参与名称解析。
+	Super::DescribeBuilding(Option);
+	for (const auto& Entry : InteractionOptions)
+	{
+		if (!Entry.TargetName.IsEmpty())
+		{
+			Option.TargetName = Entry.TargetName;
+			break;
+		}
+	}
+	if (Option.TargetName.IsEmpty()) Option.TargetName = NSLOCTEXT("Inventory", "Chest", "箱子");
 }
 
 void AAOChest::GatherInteractionOptions(FInteractionOptionBuilder& OptionBuilder)
 {
-	for (const FInteractionOption& InteractionOption : InteractionOptions)
+	// 销毁中不再开放旧库存。打开操作保留蓝图的面板，移除操作沿用建筑的权限和长按时长。
+	if (IsRemovalInProgress() || IsActorBeingDestroyed()) return;
+	for (FInteractionOption Option : InteractionOptions)
 	{
-		OptionBuilder.AddInteractionOption(InteractionOption);
+		if (Option.InteractionWidgetClass.IsNull()) continue;
+		DescribeBuilding(Option);
+		if (Option.Text.IsEmpty()) Option.Text = NSLOCTEXT("Interaction", "Open", "打开");
+		Option.ActionTag = UInteractionStatics::GetContainerAction(Option);
+		OptionBuilder.AddInteractionOption(Option);
 	}
+	Super::GatherInteractionOptions(OptionBuilder);
 }
 
-void AAOChest::CustomizeInteractionEventData(const FGameplayTag& InteractionEventTag, FGameplayEventData& InOutEventData)
+bool AAOChest::CanExecuteInteraction(const FGameplayTag& Action, const FGameplayEventData& EventData) const
 {
-	IInteractableTarget::CustomizeInteractionEventData(InteractionEventTag, InOutEventData);
+	// 移除资格与其他建筑一致。查看库存只接受本箱配置的操作，不能按列表行号打开别的面板。
+	if (IsRemovalAction(Action)) return Super::CanExecuteInteraction(Action, EventData);
+	return HasAuthority() && !IsRemovalInProgress() && !IsActorBeingDestroyed() && ChestInventory
+		&& IsValid(Cast<APawn>(EventData.Instigator.Get()))
+		&& UInteractionStatics::FindContainerAction(InteractionOptions, Action) != nullptr;
 }
 
-bool AAOChest::CanExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData) const
+bool AAOChest::ExecuteInteraction(const FGameplayTag& Action, const FGameplayEventData& EventData)
 {
-	if (!HasAuthority() || !ChestInventory)
-	{
-		return false;
-	}
-
-	const APawn* InteractingPawn = Cast<APawn>(const_cast<AActor*>(Cast<AActor>(EventData.Instigator.Get())));
-	if (!InteractingPawn)
-	{
-		return false;
-	}
-
-	const int32 SelectedInteractionIndex = UInteractionStatics::GetInteractionOptionIndexFromEventData(EventData);
-	return FindInteractionOptionByIndex(SelectedInteractionIndex) != nullptr;
+	// 移除由建筑结算。开箱先复查本箱状态，再把库存和选中的操作交给查看者的会话。
+	if (IsRemovalAction(Action)) return Super::ExecuteInteraction(Action, EventData);
+	if (!CanExecuteInteraction(Action, EventData)) return false;
+	const auto* Option = UInteractionStatics::FindContainerAction(InteractionOptions, Action);
+	return Option && UAOInteractionSessionComponent::OpenContainerFor(
+		Cast<APawn>(EventData.Instigator.Get()), ChestInventory, *Option);
 }
 
-bool AAOChest::ExecuteInteraction(const FGameplayTag& InteractionEventTag, const FGameplayEventData& EventData)
+void AAOChest::OnBuildingRemoved()
 {
-	if (!HasAuthority())
-	{
-		return false;
-	}
-
-	APawn* InteractingPawn = Cast<APawn>(const_cast<AActor*>(Cast<AActor>(EventData.Instigator.Get())));
-	if (!InteractingPawn)
-	{
-		return false;
-	}
-
-	AAOPlayerController* PlayerController = Cast<AAOPlayerController>(InteractingPawn->GetController());
-	if (!PlayerController || !ChestInventory)
-	{
-		return false;
-	}
-
-	const int32 SelectedInteractionIndex = UInteractionStatics::GetInteractionOptionIndexFromEventData(EventData);
-	const FInteractionOption* SelectedOption = FindInteractionOptionByIndex(SelectedInteractionIndex);
-	if (!SelectedOption)
-	{
-		return false;
-	}
-
-	if (UAOInteractionSessionComponent* SessionComponent = PlayerController->GetInteractionSessionComponent())
-	{
-		UAOContainerInteractionSessionModel* SessionModel = NewObject<UAOContainerInteractionSessionModel>(SessionComponent);
-		SessionModel->InitializeContainerSession(this, ChestInventory);
-		SessionModel->SetSessionWidgetClass(SelectedOption->InteractionWidgetClass.LoadSynchronous());
-		SessionComponent->StartSession(SessionModel);
-		return true;
-	}
-
-	return false;
+	// 按当前目标关闭所有查看者的会话，已经换到其他箱子的人不受影响。
+	UAOInteractionSessionComponent::CloseSessionsForActor(this);
 }
 
 bool AAOChest::CanInventoryAccessChest(const UAOInventoryComponent* InventoryComponent) const
@@ -109,25 +119,10 @@ bool AAOChest::CanInventoryAccessChest(const UAOInventoryComponent* InventoryCom
 
 bool AAOChest::IsInventoryOwnedByActiveSessionParticipant(const UAOInventoryComponent* InventoryComponent) const
 {
-	if (InventoryComponent == nullptr)
-	{
-		return false;
-	}
-
-	const APawn* OwningPawn = Cast<APawn>(InventoryComponent->GetOwner());
-	if (OwningPawn == nullptr)
-	{
-		return false;
-	}
-
-	const AController* OwnerController = OwningPawn->GetController();
-	const AAOPlayerController* PlayerController = Cast<AAOPlayerController>(OwnerController);
-	if (PlayerController == nullptr)
-	{
-		return false;
-	}
-
-	const UAOInteractionSessionComponent* SessionComponent = PlayerController->GetInteractionSessionComponent();
+	// 跨容器转移必须来自仍在查看本箱的玩家。与开箱相同，只读控制器上实际安装的会话组件。
+	const auto* Pawn = IsValid(InventoryComponent) ? Cast<APawn>(InventoryComponent->GetOwner()) : nullptr;
+	const auto* Player = IsValid(Pawn) ? Cast<APlayerController>(Pawn->GetController()) : nullptr;
+	const auto* SessionComponent = Player ? Player->FindComponentByClass<UAOInteractionSessionComponent>() : nullptr;
 	const UAOContainerInteractionSessionModel* ContainerSessionModel =
 		SessionComponent != nullptr ? SessionComponent->GetCurrentContainerSessionModel() : nullptr;
 	return ContainerSessionModel != nullptr && ContainerSessionModel->GetInteractableActor() == this;
@@ -223,14 +218,4 @@ bool AAOChest::TransferItemToInteractorInventory(APawn* InteractingPawn, int32 C
 UAOInventoryComponent* AAOChest::GetInventoryComponent()
 {
 	return ChestInventory;
-}
-
-const FInteractionOption* AAOChest::FindInteractionOptionByIndex(int32 InteractionOptionIndex) const
-{
-	if (!InteractionOptions.IsValidIndex(InteractionOptionIndex))
-	{
-		return nullptr;
-	}
-
-	return &InteractionOptions[InteractionOptionIndex];
 }

@@ -1,13 +1,11 @@
 #include "AOItemHoverTooltipWidget.h"
 
 #include "AegisOdyssey/UI/ViewModel/MVVM_ItemHoverTooltip.h"
-#include "Blueprint/WidgetTree.h"
-#include "Blueprint/WidgetLayoutLibrary.h"
+#include "AegisOdyssey/UI/Widgets/Inventory/AOInventoryUI.h"
 #include "Components/Border.h"
 #include "Components/HorizontalBox.h"
 #include "Components/Image.h"
 #include "Components/TextBlock.h"
-#include "Components/VerticalBox.h"
 #include "Input/Events.h"
 #include "InputCoreTypes.h"
 #include "ModelViewViewModel/Public/MVVMSubsystem.h"
@@ -40,8 +38,8 @@ void UAOItemHoverTooltipWidget::SetTooltipViewModel(UMVVM_ItemHoverTooltip* InVi
 
 void UAOItemHoverTooltipWidget::NativeOnInitialized()
 {
+	// 卡面由 HUD 指定的蓝图提供。等控件绑定好后再监听快照，并按首次状态决定是否显示。
 	Super::NativeOnInitialized();
-	BuildDefaultWidgetTreeIfNeeded();
 	BindViewModelToWidget();
 	BindTooltipSnapshotChanged();
 	RefreshDisplay();
@@ -91,6 +89,7 @@ FReply UAOItemHoverTooltipWidget::NativeOnMouseButtonDown(const FGeometry& InGeo
 
 void UAOItemHoverTooltipWidget::RefreshDisplay()
 {
+	// 丢失数据源时立即复位。正常离开仍走淡出，以便快速移入下一格时从当前透明度继续。
 	if (TooltipViewModel == nullptr)
 	{
 		FadeState = ETooltipFadeState::Hidden;
@@ -104,20 +103,10 @@ void UAOItemHoverTooltipWidget::RefreshDisplay()
 	{
 		RefreshHeaderFromViewModel();
 
-		// 进入显示态前先把这次快照内容和位置更新到位，
-		// 避免淡入过程中还残留上一条 Tooltip 的旧文本或旧坐标。
-		ForceLayoutPrepass();
-
-		if (RootBorder != nullptr)
-		{
-			RootBorder->SetRenderTranslation(ResolveTooltipCanvasPosition());
-		}
-		else
-		{
-			SetPositionInViewport(ResolveTooltipCanvasPosition(), false);
-		}
-
+		// 折叠的控件不会参与预排版。先恢复可见性，再用新内容定位，本帧绘制时已经避开来源格。
 		BeginFadeIn();
+		UAOInventoryUI::PositionItemPopup(*this, RootBorder, TooltipViewModel->GetScreenSpacePosition(),
+			TooltipViewModel->GetSourceWidth() * .5f + 10.f);
 		return;
 	}
 
@@ -125,39 +114,6 @@ void UAOItemHoverTooltipWidget::RefreshDisplay()
 	{
 		BeginFadeOut();
 	}
-}
-
-void UAOItemHoverTooltipWidget::BuildDefaultWidgetTreeIfNeeded()
-{
-	// 如果宿主蓝图已经提供了完整的 Tooltip 结构，就完全尊重蓝图。
-	// 只有在当前类直接被拿来用、并且还没有任何 WidgetTree 时，才补一个最小可见闭环。
-	if (WidgetTree == nullptr || WidgetTree->RootWidget != nullptr)
-	{
-		return;
-	}
-
-	RootBorder = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), TEXT("TooltipRootBorder"));
-	WidgetTree->RootWidget = RootBorder;
-	RootBorder->SetPadding(FMargin(12.0f));
-	RootBorder->SetBrushColor(FLinearColor(0.05f, 0.05f, 0.05f, 0.92f));
-
-	UVerticalBox* RootVerticalBox = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("TooltipRootVerticalBox"));
-	RootBorder->SetContent(RootVerticalBox);
-
-	UHorizontalBox* HeaderBox = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("TooltipHeaderBox"));
-	RootVerticalBox->AddChildToVerticalBox(HeaderBox);
-
-	ItemIconImage = WidgetTree->ConstructWidget<UImage>(UImage::StaticClass(), TEXT("TooltipItemIconImage"));
-	ItemIconImage->SetVisibility(ESlateVisibility::Collapsed);
-	HeaderBox->AddChildToHorizontalBox(ItemIconImage);
-
-	ItemNameText = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("TooltipItemNameText"));
-	ItemNameText->SetAutoWrapText(true);
-	HeaderBox->AddChildToHorizontalBox(ItemNameText);
-
-	ItemDescriptionText = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("TooltipItemDescriptionText"));
-	ItemDescriptionText->SetAutoWrapText(true);
-	RootVerticalBox->AddChildToVerticalBox(ItemDescriptionText);
 }
 
 void UAOItemHoverTooltipWidget::BindViewModelToWidget()
@@ -266,9 +222,16 @@ float UAOItemHoverTooltipWidget::ResolveActiveFadeDuration() const
 
 void UAOItemHoverTooltipWidget::RefreshHeaderFromViewModel()
 {
+	// 先按本次来源切换操作行，再更新图文。没有说明或图标时不复用上一格留下的空白。
 	if (TooltipViewModel == nullptr)
 	{
 		return;
+	}
+
+	if (ContextHint)
+	{
+		ContextHint->SetVisibility(TooltipViewModel->HasContextActions()
+			? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
 	}
 
 	if (ItemNameText != nullptr)
@@ -279,6 +242,8 @@ void UAOItemHoverTooltipWidget::RefreshHeaderFromViewModel()
 	if (ItemDescriptionText != nullptr)
 	{
 		ItemDescriptionText->SetText(TooltipViewModel->GetItemDescription());
+		ItemDescriptionText->SetVisibility(TooltipViewModel->GetItemDescription().IsEmpty()
+			? ESlateVisibility::Collapsed : ESlateVisibility::HitTestInvisible);
 	}
 
 	if (ItemIconImage != nullptr)
@@ -287,15 +252,4 @@ void UAOItemHoverTooltipWidget::RefreshHeaderFromViewModel()
 		ItemIconImage->SetVisibility(
 			TooltipViewModel->HasValidItemIcon() ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
 	}
-}
-
-FVector2D UAOItemHoverTooltipWidget::ResolveTooltipCanvasPosition() const
-{
-	if (TooltipViewModel == nullptr || GetOwningPlayer() == nullptr)
-	{
-		return FVector2D::ZeroVector;
-	}
-
-	const FGeometry PlayerScreenGeometry = UWidgetLayoutLibrary::GetPlayerScreenWidgetGeometry(GetOwningPlayer());
-	return PlayerScreenGeometry.AbsoluteToLocal(TooltipViewModel->GetScreenSpacePosition());
 }

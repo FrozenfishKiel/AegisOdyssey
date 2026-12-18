@@ -9,7 +9,7 @@
 class UCommonActivatableWidget;
 class UAOInteractionSessionComponent;
 
-UCLASS(Abstract, BlueprintType)
+UCLASS(BlueprintType)
 class AEGISODYSSEY_API UAOInteractionSessionModel : public UObject
 {
 	GENERATED_BODY()
@@ -19,6 +19,7 @@ public:
 	virtual void DeactivateSession();
 
 	virtual AActor* GetInteractableActor() const { return InteractableActor.Get(); }
+	void SetInteractableActor(AActor* Actor) { InteractableActor = Actor; }
 	UAOInteractionSessionComponent* GetOwnerSessionComponent() const { return OwnerSessionComponent.Get(); }
 
 	virtual TSubclassOf<UCommonActivatableWidget> GetSessionWidgetClass() const { return SessionWidgetClass; }

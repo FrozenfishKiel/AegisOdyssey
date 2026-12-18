@@ -59,6 +59,7 @@ private:
 		meta = (AllowPrivateAccess = "true"))
 	bool bEnabled = true;
 
-	// 当前动作项底层保存的完整决议数据。
+	// 打开菜单时的动作快照。按钮转发它来执行操作，GC 在菜单复用前仍能追踪快照中的物品。
+	UPROPERTY(Transient)
 	FAOInventoryItemContextAction ResolvedAction;
 };

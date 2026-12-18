@@ -5,7 +5,7 @@ using System.Collections.Generic;
 
 public class AegisOdysseyEditorTarget : TargetRules
 {
-	// 注册编辑器目标和主模块，并使用已安装引擎的构建规则。
+	// 编辑器目标同时加载玩法模块和调试工具，游戏目标仍单独构建玩法。
 	public AegisOdysseyEditorTarget(TargetInfo Target) : base(Target)
 	{
 		Type = TargetType.Editor;
@@ -13,6 +13,6 @@ public class AegisOdysseyEditorTarget : TargetRules
 		DefaultBuildSettings = BuildSettingsVersion.V7;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;
 
-		ExtraModuleNames.AddRange( new string[] { "AegisOdyssey" } );
+		ExtraModuleNames.AddRange(new string[] { "AegisOdyssey", "AegisOdysseyEditor" });
 	}
 }

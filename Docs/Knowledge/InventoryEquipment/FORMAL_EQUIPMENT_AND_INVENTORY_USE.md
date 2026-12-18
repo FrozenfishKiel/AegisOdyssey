@@ -7,36 +7,21 @@ tags:
   - inventory-use
 aliases:
   - Formal Equipment And Inventory Use
-  - 正式装备栏与库存使用链说�?---
+  - 正式装备栏与库存使用链说明
+---
 
-# 正式装备栏与库存使用链说�?
-更新时间�?026-05-20  
-适用范围：当前正式装备栏的装�?卸下链、库存右键使用链、统一获得物品通知链�? 
-不适用范围：具体某件装备资产怎么配、美�?Widget 外观、所有武器案例细节�?
-## 1. 当前库存里的“使用”不是一种语�?
-当前 `TryUseItemAtSlot(...)` 只是统一入口，不是统一业务�?
-真正分流发生在物品实例层�?
-1. 默认 `UAOInventoryItemInstance` 走消耗品语义
-2. `UAOEquipmentInstance` 走武�?装备管理语义
-3. `UAOFormalEquipmentInstance` 走正式装备管理语�?
-所以“右键使用”当前正确理解是�?
-**库存先统一入口，再由实例类型决定真正业务�?*
+# 正式装备栏与库存使用链说明
 
-## 2. 消耗品当前怎么使用
+**状态**　穿戴与菜单接线记录。2026-12-11 复核了使用分流、消耗品和获得通知入口；现行类职责见[库存与装备项目地图](PROJECT_MAP.md)。
 
-优先看：
+## 1. 库存使用怎样分流
 
-- `Source/AegisOdyssey/Inventory/AOInventoryItemInstance.*`
-- `Source/AegisOdyssey/Inventory/Fragments/AOFragment_Consumable.*`
+服务端通过 `TryUseItemAtSlot` 定位源格。持续手持由快捷栏协调实例的拿起和放下，装备实例在此接入武器管理。一次性动作交给实例的 `TryUseFromInventory`，基类委托消耗片段，`UAOFormalEquipmentInstance` 委托正式穿戴管理器。
 
-当前链路是：
+## 2. 消耗品从库存使用
 
-1. 菜单只在 `CanUseFromInventory(...)` 为真时显示“使用�?2. `TryUseItemAtSlot(...)` 在服务端调用 `TryUseFromInventory(...)`
-3. 默认实例会读�?`AOFragment_Consumable`
-4. 逐个对使用�?ASC 应用 `EffectsToApply`
-5. 成功后返�?`ConsumeCount = 1`
-6. 库存组件再统一扣减堆叠并广播槽位变�?
-这条链当前已经是正式实现，不是历史方案�?
+普通消耗先申请效果，成功后由权威库存扣量。配置返还物的消耗品先预留库存置换，效果生效后提交。片段、实例、槽位的分工和实际入口见[库存与装备项目地图](PROJECT_MAP.md)。
+
 ## 3. 正式装备当前怎么从库存进入角色身�?
 优先看：
 
@@ -141,23 +126,10 @@ aliases:
 这层现在可以分成两部分来理解�?
 1. `FormalEquipmentList` 负责“这一帧五个正式槽里分别装了什么�?2. 正式装备管理器负责“这五个槽本身分别是谁�?
 所以正式装备栏当前不是一排普通物品格子，而是五个固定语义槽位上的物品快照�?
-## 9. 获得物品通知当前怎么�?
-优先看：
+## 9. 获得物品通知
 
-- `Source/AegisOdyssey/Inventory/AOInventoryComponent.*`
-- `Source/AegisOdyssey/Inventory/AOInventoryMessageSubsystem.*`
-- `Source/AegisOdyssey/UI/AOHUDViewModelComponent.cpp`
-- `Source/AegisOdyssey/UI/ViewModel/MVVM_HUD.*`
-- `Source/AegisOdyssey/UI/Widgets/HUD/AOMainUI.cpp`
+通过统一入包的物品由实际接收容器在提交后分发消息。当前整批入包先试快捷栏，随后按优先级查找其他开放容器。HUD 订阅库存消息并生成显示数据。[入包与消息职责](PROJECT_MAP.md)
 
-当前正式链路是：
-
-1. 成功入包
-2. 背包组件构建 `FAOInventoryAcquisitionMessage`
-3. 世界子系统广�?4. HUD 桥接层只保留本地玩家相关通知
-5. `UMVVM_HUD` 维护最新一条和待消费队�?6. `AOMainUI` 或蓝图提示层消费这批通知
-
-这条链当前只对“真正进入背包”的结果生效�?
 ## 10. 本轮确认的边�?
 1. 正式装备栏和武器快捷栏共享库存实例语义，但不共享真相层�?2. 正式装备栏已进入 `投影 -> ViewModel -> UI` 的观察结构�?3. 消耗品使用、正式装备使用、武器装备切槽都在复用同一个“库存使用入口”，但后续业务分流完全不同�?4. 获取物品通知当前已经是正式链路，不应再在来源玩法里手写第二套 HUD 提示�?
 ## 11. ��ʽװ����ק��ڵ��������岹��

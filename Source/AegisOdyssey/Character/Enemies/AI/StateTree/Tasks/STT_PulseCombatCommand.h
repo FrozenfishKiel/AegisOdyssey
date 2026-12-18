@@ -91,6 +91,7 @@ struct AEGISODYSSEY_API FSTT_PulseCombatCommand : public FStateTreeTaskCommonBas
 	}
 
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	// 到达输入节拍时追加一次按键。带有决策组件的普攻要仍有欲望、没有反击扣分且目标可打到。
 	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
 
 private:

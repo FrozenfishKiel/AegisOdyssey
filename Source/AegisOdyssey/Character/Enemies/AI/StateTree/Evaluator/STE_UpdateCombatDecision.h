@@ -13,6 +13,29 @@ struct FUpdateCombatDecisionInstanceData
 {
 	GENERATED_BODY()
 
+	// 环境评估器送来的当帧武器观测。没有近战感知的角色可以省略绑定，默认没有可响应的来势。
+	UPROPERTY(EditAnywhere, Category="Input", meta=(Optional))
+	FAOObservedMeleeThreat WeaponThreat;
+
+	// 主动弹反最多提前多少秒发起。防御动作自己的窗口及实际命中最终决定结果。
+	UPROPERTY(EditAnywhere, Category = "Config", meta=(ClampMin="0"))
+	float ParryLeadSeconds = 0.15f;
+
+	// 挡住一击后愿意继续提防同一对手的最长时间（秒）。仅在对手仍位于可见攻击范围内时生效。
+	UPROPERTY(EditAnywhere, Category="Config", meta=(ClampMin="0", Units="s"))
+	float GuardFollowupSeconds = 0.32f;
+
+	// 真实连中或重创给翻滚带来的额外分数；它使成功脱离追击比留在原位继续举挡更有价值。
+	UPROPERTY(EditAnywhere, Category="Config", meta=(ClampMin="0"))
+	int32 ImpactEscapeBonus = 26;
+	// 实际出弹反所需的最低时机把握；准备欲望仍能反映观测到的微弱迹象。
+	UPROPERTY(EditAnywhere, Category="Config", meta=(ClampMin="0", ClampMax="1"))
+	float MinimumParryConfidence = 0.55f;
+
+	// 可及时脱离来势又能保留出手位置的短步收益。只在环境已核对落点、时间和通道时加给走位。
+	UPROPERTY(EditAnywhere, Category="Config", meta=(ClampMin="0"))
+	int32 ClearStepBonus = 20;
+
 	// 当前决策评估所观察到的目标。
 	UPROPERTY(EditAnywhere, Category = "Input")
 	TObjectPtr<AActor> CurrentTarget = nullptr;
@@ -37,25 +60,25 @@ struct FUpdateCombatDecisionInstanceData
 	UPROPERTY(EditAnywhere, Category = "Output")
 	FGameplayTag SelectedIntentTag;
 
-	// 选中主意图的 Desire 值。
+	// 选中主意图的整数欲望，供行为树绑定和调试读取。
 	UPROPERTY(EditAnywhere, Category = "Output")
-	float SelectedIntentDesire = 0.0f;
+	int32 SelectedIntentDesire = 0;
 
-	// 选中主意图的最终 Score 值。
+	// 选中主意图的整数选优分数。
 	UPROPERTY(EditAnywhere, Category = "Output")
-	float SelectedIntentScore = 0.0f;
+	int32 SelectedIntentScore = 0;
 
 	// 实际被拿来查询指标的意图标签。
 	UPROPERTY(EditAnywhere, Category = "Output")
 	FGameplayTag ResolvedObservedIntentTag;
 
-	// 观测意图的 Desire 值。
+	// 被观测意图的整数欲望，用于调试对照。
 	UPROPERTY(EditAnywhere, Category = "Output")
-	float ObservedIntentDesire = 0.0f;
+	int32 ObservedIntentDesire = 0;
 
-	// 观测意图的 Score 值。
+	// 被观测意图本轮的整数选优分数。
 	UPROPERTY(EditAnywhere, Category = "Output")
-	float ObservedIntentScore = 0.0f;
+	int32 ObservedIntentScore = 0;
 
 	// 当前是否成功拿到了观测意图的运行时指标。
 	UPROPERTY(EditAnywhere, Category = "Output")
@@ -83,9 +106,9 @@ struct AEGISODYSSEY_API FSTE_UpdateCombatDecision : public FStateTreeEvaluatorCo
 
 	FSTE_UpdateCombatDecision() = default;
 
-	// 返回本 Evaluator 使用的实例数据结构。
+	// StateTree 用这个类型分配每只角色独立的事实输入和意图输出。
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 
-	// 每帧把当前战斗事实送入决策组件，并同步战斗侧评估结果。
+	// 每轮收集战斗事实，把近期交手计入普攻欲望，并把评分和候选更新给行为层。
 	virtual void Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
 };

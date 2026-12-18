@@ -15,6 +15,9 @@ class AEGISODYSSEY_API UAOCombatAttributeSet : public UAOAttributeSet
 public:
 	UAOCombatAttributeSet();
 
+	// 从角色现有资源中扣除本击的消耗，返回实际减少值，供弹反、格挡及普通命中共用。
+	static float SpendAvailable(UAbilitySystemComponent& ASC, const FGameplayAttribute& Resource, float Cost);
+
 	// 这里保留角色常驻战斗属性与最终汇总属性。
 	// 武器、正式装备等外部来源属性现在各自放在独立的专用 AttributeSet 上，
 	// 最终再通过派生属性链汇总到 Attack / Defense / Resistance / CritChance / CritDamage。
@@ -49,11 +52,20 @@ public:
 
 protected:
 	void GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
+	// 将效果中的体力、韧性增量结算到资源；自然体力恢复受饥渴影响，自然韧性恢复须等损失后的冷却结束。
 	virtual bool PreGameplayEffectExecute(struct FGameplayEffectModCallbackData& Data) override;
 	virtual void PostGameplayEffectExecute(const struct FGameplayEffectModCallbackData& Data) override;
 	virtual void PreAttributeBaseChange(const FGameplayAttribute& Attribute, float& NewValue) const override;
 	virtual void PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue) override;
+	// 属性结算后记录韧性下降的恢复期限，并将最终 MaxSpeed 同步到角色移动组件。
 	virtual void PostAttributeChange(const FGameplayAttribute& Attribute, float OldValue, float NewValue) override;
+
+	// 每次实际损失韧性后暂停自然恢复的游戏时间，单位秒；属性结算读取，后续损失会重新等待完整时长。
+	UPROPERTY(EditDefaultsOnly, Category = "AO|Stamina", meta = (ClampMin = "0", Units = "s"))
+	float StaminaRecoveryDelay = 12.0f;
+
+	// 最近一次韧性下降后允许自然恢复的世界时间；下降回调重置、恢复效果读取，初始零表示尚未受损。
+	double StaminaRecoveryAllowedTime = 0.0;
 
 public:
 	UPROPERTY(BlueprintReadOnly, Category = "AO|Stamina", meta = (AllowPrivateAccess = true))
@@ -112,7 +124,10 @@ public:
 	UPROPERTY(BlueprintReadOnly, ReplicatedUsing = OnRep_MaxSpeed, Category = "AO|Speed", meta = (AllowPrivateAccess = true))
 	FGameplayAttributeData MaxSpeed;
 	UFUNCTION()
-	void OnRep_MaxSpeed();
+	// 将服务端最终速度同步到本地预测使用的移动组件。
+	void OnRep_MaxSpeed(const FGameplayAttributeData& OldValue);
+	// 将已结算的 GAS 速度投递给当前 Avatar，启动或换人时允许 Avatar 尚未到位。
+	void ApplyMaxSpeedToAvatar() const;
 
 	// Bonus 属性只做中间承接，避免把临时加成直接写进本体属性后丢失来源边界。
 	UPROPERTY(BlueprintReadOnly, ReplicatedUsing = OnRep_SprintSpeedBonus, Category = "AO|SprintSpeedBonus", meta = (AllowPrivateAccess = true))

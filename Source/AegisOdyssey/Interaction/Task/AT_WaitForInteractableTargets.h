@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Abilities/Tasks/AbilityTask.h"
+#include "AegisOdyssey/Interaction/InteractionOption.h"
 #include "AT_WaitForInteractableTargets.generated.h"
 
 /**
@@ -17,24 +18,19 @@ class AEGISODYSSEY_API UAT_WaitForInteractableTargets : public UAbilityTask
 {
 	GENERATED_BODY()
 public:
-	UAT_WaitForInteractableTargets(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+	// 沿用 GAS 的任务初始化器，供蓝图节点派生的扫描任务构造。
+	UAT_WaitForInteractableTargets(const FObjectInitializer& Initializer) : Super(Initializer) {}
+
+	// 蓝图交互能力只在候选或优先目标变化时收到通知，避免重新挂起相同输入。
 	UPROPERTY(BlueprintAssignable)
 	FInteractableObjectsChangedEvent InteractableObjectsChanged;
+
 protected:
-	static void LineTrace(FHitResult& OutHitResult, const UWorld* World, const FVector& Start, const FVector& End, FName ProfileName, const FCollisionQueryParams Params);
+	// 逐个向角色查询场景对象，保留对象内的操作顺序，变化时才通知能力。
+	void UpdateInteractableOptions(const TArray<UObject*>& Targets);
 
-	static bool ClipCameraRayToAbilityRange(FVector CameraLocation, FVector CameraDirection, FVector AbilityCenter, float AbilityRange, FVector& ClippedPosition);
-
-	void UpdateInteractableOptions(const TArray<TScriptInterface<IInteractableTarget>>& InteractableTargets);
-
-	void AimWithPlayerController(const AActor* InSourceActor, FCollisionQueryParams Params, const FVector& TraceStart, float MaxRange, FVector& OutTraceEnd, bool bIgnorePitch = false) const;
-
-
-	FCollisionProfileName TraceProfile;
-
-	// Does the trace affect the aiming pitch
-	bool bTraceAffectsAimPitch = true;
-
+	// 上次已通知的候选及准星顺序。用于扫描去重，任务结束后不再持有对象。
+	UPROPERTY(Transient)
 	TArray<FInteractionOption> CurrentOptions;
 };
 

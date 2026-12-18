@@ -7,9 +7,7 @@
 #endif // UE_WITH_IRIS
 #include "AOInventoryItemDefinition.h"
 #include "AOInventoryComponent.h"
-#include "AbilitySystemBlueprintLibrary.h"
-#include "AbilitySystemComponent.h"
-#include "AegisOdyssey/Inventory/AOInventoryManagerComponent.h"
+#include "GameFramework/Pawn.h"
 #include "AegisOdyssey/Inventory/Fragments/AOFragment_Consumable.h"
 #include "Net/UnrealNetwork.h"
 
@@ -31,30 +29,24 @@ void UAOInventoryItemInstance::GetLifetimeReplicatedProps(TArray<class FLifetime
 	DOREPLIFETIME(ThisClass , RuntimeOwnerActor);
 }
 
-UAOInventoryManagerComponent* UAOInventoryItemInstance::FindTargetInventoryManager() const
-{
-	if (AActor* OwnerActor = GetRuntimeOwnerActor())
-	{
-		return OwnerActor->FindComponentByClass<UAOInventoryManagerComponent>();
-	}
-	return nullptr;
-}
-
 bool UAOInventoryItemInstance::CanUseFromInventory(const FAOInventoryEntry& InventoryEntry, APawn* UserPawn) const
 {
+	if (GetQuickBarUse() == EAOQuickBarUse::Held)
+	{
+		return UserPawn && InventoryEntry.Instance == this && InventoryEntry.SlotOwnerComponent &&
+			InventoryEntry.SlotOwnerComponent->GetOwner() == UserPawn;
+	}
 	return CanUseConsumableFromInventory();
 }
 
 bool UAOInventoryItemInstance::TryUseFromInventory(FAOInventoryEntry& InventoryEntry, APawn* UserPawn, int32& OutConsumeCount)
 {
+	// 先核对源格仍持有这个实例且允许使用，再让定义上的消耗品片段结算效果与用量。前置检查失败时无需扣量。
 	OutConsumeCount = 0;
-	if (!CanUseFromInventory(InventoryEntry, UserPawn) || !TryApplyConsumableUseEffects(UserPawn))
-	{
-		return false;
-	}
-
-	OutConsumeCount = 1;
-	return true;
+	const UAOInventoryItemDefinition* Definition = GetItemCDO();
+	const UAOFragment_Consumable* Consumable = Definition ? Definition->FindFragmentByClass<UAOFragment_Consumable>() : nullptr;
+	return Consumable && InventoryEntry.Instance == this && CanUseFromInventory(InventoryEntry, UserPawn) &&
+		Consumable->TryUse(InventoryEntry, UserPawn, OutConsumeCount);
 }
 
 bool UAOInventoryItemInstance::CanUseConsumableFromInventory() const
@@ -67,50 +59,6 @@ bool UAOInventoryItemInstance::CanUseConsumableFromInventory() const
 
 	const UAOFragment_Consumable* ConsumableFragment = ItemDefinition->FindFragmentByClass<UAOFragment_Consumable>();
 	return ConsumableFragment != nullptr && ConsumableFragment->HasUsableEffect();
-}
-
-bool UAOInventoryItemInstance::TryApplyConsumableUseEffects(APawn* UserPawn) const
-{
-	if (UserPawn == nullptr)
-	{
-		return false;
-	}
-
-	const UAOInventoryItemDefinition* ItemDefinition = GetItemCDO();
-	if (ItemDefinition == nullptr)
-	{
-		return false;
-	}
-
-	const UAOFragment_Consumable* ConsumableFragment = ItemDefinition->FindFragmentByClass<UAOFragment_Consumable>();
-	if (ConsumableFragment == nullptr || !ConsumableFragment->HasUsableEffect())
-	{
-		return false;
-	}
-
-	UAbilitySystemComponent* TargetASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(UserPawn);
-	if (TargetASC == nullptr)
-	{
-		return false;
-	}
-
-	bool bAppliedAnyEffect = false;
-	for (const TSubclassOf<UGameplayEffect>& EffectClass : ConsumableFragment->EffectsToApply)
-	{
-		if (EffectClass == nullptr)
-		{
-			continue;
-		}
-
-		const FActiveGameplayEffectHandle AppliedHandle =
-			TargetASC->ApplyGameplayEffectToSelf(
-				EffectClass.GetDefaultObject(),
-				ConsumableFragment->EffectLevel,
-				TargetASC->MakeEffectContext());
-		bAppliedAnyEffect |= AppliedHandle.IsValid();
-	}
-
-	return bAppliedAnyEffect;
 }
 
 //在创建Instance的时候要设定ItemDef

@@ -30,7 +30,7 @@ public:
 	/** 返回当前正在被 UI 观察的制造组件。 */
 	UAOCraftingComponent* GetObservedCraftingComponent() const;
 
-	/** 从底层制造组件重新拉取整包观察快照。 */
+	/** 更新配方与队列快照，切换制造来源时只保留仍可见的选中项。 */
 	UFUNCTION(BlueprintCallable, Category = "AO|Crafting")
 	void RefreshObservationData();
 
@@ -102,11 +102,11 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AO|Crafting")
 	bool GetActiveQueueEntry(FAOCraftingQueueEntryViewData& OutQueueEntry) const;
 
-	/** 计算任意队列项当前的剩余秒数。 */
+	/** 返回当前一件的剩余秒数，暂停时冻结已完成的工作量。 */
 	UFUNCTION(BlueprintPure, Category = "AO|Crafting")
 	float GetQueueEntryRemainingSeconds(const FAOCraftingQueueEntryViewData& QueueEntry) const;
 
-	/** 计算任意队列项当前单件制作的进度比例。 */
+	/** 返回制作比例，活动项按服务器时间推进，暂停项读取已保存比例。 */
 	UFUNCTION(BlueprintPure, Category = "AO|Crafting")
 	float GetQueueEntryProgressRatio(const FAOCraftingQueueEntryViewData& QueueEntry) const;
 

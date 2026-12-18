@@ -15,11 +15,6 @@ UAOWeaponInstance::UAOWeaponInstance(const FObjectInitializer& ObjectInitializer
 {
 }
 
-void UAOWeaponInstance::SetItemDef(TSubclassOf<UAOInventoryItemDefinition> InDef)
-{
-	Super::SetItemDef(InDef);
-}
-
 const UAOAttackEffectProfile* UAOWeaponInstance::GetEffectiveAttackEffectProfile() const
 {
 	const UAOWeaponDefinition* WeaponDefinition = Cast<UAOWeaponDefinition>(GetItemCDO());

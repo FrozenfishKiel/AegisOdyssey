@@ -16,7 +16,9 @@ public:
 	// Sets default values for this actor's properties
 	AAOEnemyBotController();
 
-	virtual AActor* GetSenseResultActor_Implementation() const override {return FocusActor.Get();}
+	// 直接读取控制器当前目标，清空目标时感知接口不会留下第二份旧引用。
+	virtual AActor* GetSenseResultActor_Implementation() const override { return GetCurrentTarget(); }
+	// 只接收当前行为有权使用的感知目标。
 	virtual void SetSenseResultActor_Implementation(AActor* SenseResultActor) override;
 protected:
 	// Called when the game starts or when spawned
@@ -24,7 +26,4 @@ protected:
 public:
 	// Called every frame
 	virtual void Tick(float DeltaTime) override;
-private:
-	UPROPERTY()
-	TWeakObjectPtr<AActor> FocusActor;
 };

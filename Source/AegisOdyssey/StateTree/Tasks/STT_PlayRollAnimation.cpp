@@ -6,6 +6,7 @@
 #include "AegisOdyssey/Character/AOCharacter.h"
 #include "AegisOdyssey/Character/Enemies/AI/Decision/AOAIDecisionComponent.h"
 #include "AIController.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "Abilities/GameplayAbility.h"
 #include "GameFramework/Pawn.h"
 #include "GameplayAbilitySpec.h"
@@ -14,6 +15,7 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STT_PlayRollAnimation)
 
+// 从玩家输入或 AI 已核对的退路构造同一份翻滚请求。AI 重按不会取消正在播放的翻滚，只有能力确实运行才消耗成功次数。
 EStateTreeRunStatus FSTT_PlayRollAnimation::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
@@ -30,10 +32,27 @@ EStateTreeRunStatus FSTT_PlayRollAnimation::EnterState(FStateTreeExecutionContex
 		return EStateTreeRunStatus::Failed;
 	}
 
+	InstanceData.AbilitySpecHandle = {};
+	InstanceData.bActivated = false;
+	auto* DirectionOwner = UAOAIDecisionComponent::FindAIDecisionComponent(Character);
+	// 只有由战斗意图驱动的 AI 使用按键预算。脚本或玩家单独调用共享翻滚时，仍可不提供 AI 意图和方向。
+	auto* Decision = !Character->IsPlayerControlled() && DirectionOwner
+		&& DirectionOwner->GetIntentRuntimeStates().Contains(AOGameplayTags::AI_Intent_Roll) ? DirectionOwner : nullptr;
+	FVector PendingActionDirection;
+	if (Decision && (!Decision->CanPressRoll(Character->GetWorld()->GetTimeSeconds())
+		|| !Decision->MatchesCurrentDecisionTag(AOGameplayTags::AI_Intent_Roll)
+		|| !Decision->GetPendingActionDirection(PendingActionDirection)))
+	{
+		return EStateTreeRunStatus::Failed;
+	}
 	for (const FGameplayAbilitySpec& AbilitySpec : InstanceData.AbilitySystemComponent->GetActivatableAbilities())
 	{
 		if (AbilitySpec.Ability != nullptr && AbilitySpec.Ability->GetAssetTags().HasTagExact(InstanceData.InputTag) && AbilitySpec.IsActive())
 		{
+			if (Decision)
+			{
+				return EStateTreeRunStatus::Failed;
+			}
 			InstanceData.AbilitySystemComponent->CancelAbilityHandle(AbilitySpec.Handle);
 		}
 	}
@@ -52,14 +71,15 @@ EStateTreeRunStatus FSTT_PlayRollAnimation::EnterState(FStateTreeExecutionContex
 	TargetData->BackwardLeftMontage = InstanceData.BackwardLeftMontage;
 	TargetData->BackwardRightMontage = InstanceData.BackwardRightMontage;
 
-	FVector PendingActionDirection = FVector::ZeroVector;
-	if (UAOAIDecisionComponent* DecisionComponent = UAOAIDecisionComponent::FindAIDecisionComponent(Character))
+	if (Decision)
 	{
-		if (DecisionComponent->GetPendingActionDirection(PendingActionDirection))
-		{
-			TargetData->ExplicitDirection = PendingActionDirection;
-			DecisionComponent->ClearPendingActionDirection();
-		}
+		TargetData->ExplicitDirection = PendingActionDirection;
+	}
+	else if (DirectionOwner && DirectionOwner->GetPendingActionDirection(PendingActionDirection))
+	{
+		// 受玩家控制的角色也可能由既有行为提供一次显式方向；仍按原规则消费它。
+		TargetData->ExplicitDirection = PendingActionDirection;
+		DirectionOwner->ClearPendingActionDirection();
 	}
 
 	TargetData->MoveInputDirection = Character->GetLastMovementInputVector();
@@ -91,6 +111,19 @@ EStateTreeRunStatus FSTT_PlayRollAnimation::EnterState(FStateTreeExecutionContex
 		nullptr,
 		&EventData);
 
+	if (Decision)
+	{
+		const auto* Spec = InstanceData.AbilitySystemComponent->FindAbilitySpecFromHandle(InstanceData.AbilitySpecHandle);
+		const bool bStarted = InstanceData.bActivated && Spec && Spec->IsActive();
+		UE_LOG(LogStateTree, Log, TEXT("[EscapeRoll] %s started=%d pressure=%d direction=%s"),
+			*Character->GetName(), bStarted, !!Decision->GetCombatFacts().EscapeAttacker, *PendingActionDirection.ToCompactString());
+		if (!bStarted)
+		{
+			return EStateTreeRunStatus::Failed;
+		}
+		Decision->RecordStartedRoll(Character->GetWorld()->GetTimeSeconds());
+		Decision->ClearPendingActionDirection();
+	}
 	return EStateTreeRunStatus::Running;
 }
 

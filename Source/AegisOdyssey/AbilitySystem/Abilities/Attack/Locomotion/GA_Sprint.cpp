@@ -2,6 +2,8 @@
 
 
 #include "GA_Sprint.h"
+#include "AegisOdyssey/AOGameplayTags.h"
+#include "AegisOdyssey/AbilitySystem/AOEffects/AOSurvivalEffects.h"
 
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AegisOdyssey/AOLogChannels.h"
@@ -17,6 +19,7 @@ UE_DEFINE_GAMEPLAY_TAG_STATIC(TAG_Ability_Sprint_CostVigorValue, "Ability.Sprint
 UGA_Sprint::UGA_Sprint(const FObjectInitializer& ObjectInitializer)
 	:Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	ReplicationPolicy = EGameplayAbilityReplicationPolicy::ReplicateYes;
 	SprintSpeedBonusAmount = 0.f;
 	bVigorExhaustedBroadcasted = false;
@@ -37,12 +40,13 @@ bool UGA_Sprint::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, con
 		return false;
 	}
 
-	AActor* AvatarActor = GetAvatarActorFromActorInfo();
-	if (!AvatarActor)
+	// 满载标签由服务端 GE 维护。检查调用此次激活的 ActorInfo，也能覆盖 CDO 上的激活预检。
+	const UAbilitySystemComponent* ASC = ActorInfo != nullptr ? ActorInfo->AbilitySystemComponent.Get() : nullptr;
+	if (ASC == nullptr || !ActorInfo->AvatarActor.IsValid() || ASC->HasMatchingGameplayTag(TAG_State_Carry_AtLimit))
 	{
 		return false;
 	}
-	if (const UAOCombatAttributeSet* CombatAttribute = Cast<UAOCombatAttributeSet>(GetAbilitySystemComponentFromActorInfo()->GetAttributeSet(UAOCombatAttributeSet::StaticClass())))
+	if (const UAOCombatAttributeSet* CombatAttribute = ASC->GetSet<UAOCombatAttributeSet>())
 	{
 		float CurrentVigor = CombatAttribute->GetVigor();
 		if (CurrentVigor <= 0.f) return false;

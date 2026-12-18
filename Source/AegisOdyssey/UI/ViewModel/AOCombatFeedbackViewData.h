@@ -195,7 +195,7 @@ private:
 		bShouldEnqueueForHUD = bIsLocalRelevant;
 
 		// 世界飘字当前只给“本地玩家打出去的结果”。
-		// 完全格挡和无敌命中虽然也会进入 HUD 数据，但不会默认进入世界飘字通道。
+		// 格挡可显示减伤后的结果；无敌命中只进入 HUD 数据。
 		bShouldEnqueueForWorldFloatingText = bIsLocalInstigator && bShouldDisplayFloatingText;
 	}
 };

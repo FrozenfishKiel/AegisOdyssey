@@ -25,12 +25,14 @@ public:
 		const FGameplayTagContainer* TargetTags = nullptr,
 		FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
 
+	// 接收反应事件并启动动画；蓝图已结束或动画不可用时不留下任务与控制锁。
 	virtual void ActivateAbility(
 		const FGameplayAbilitySpecHandle Handle,
 		const FGameplayAbilityActorInfo* ActorInfo,
 		const FGameplayAbilityActivationInfo ActivationInfo,
 		const FGameplayEventData* TriggerEventData) override;
 
+	// 统一收尾正常结束、取消和失败，归还自己的状态并停止所属动画任务。
 	virtual void EndAbility(
 		const FGameplayAbilitySpecHandle Handle,
 		const FGameplayAbilityActorInfo* ActorInfo,
@@ -51,6 +53,7 @@ protected:
 	UFUNCTION()
 	void OnMontageCancelled();
 
+	// 动画允许移动时只解除本反应持有的移动锁。
 	UFUNCTION()
 	void OnAllowMoveEvent(FGameplayEventData Payload);
 
@@ -60,7 +63,6 @@ protected:
 private:
 	void PlayMontageAnimation();
 	void ApplyActivateEffectToSelf();
-	void ReleaseMoveLock() const;
 
 private:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "ParriedReact", meta = (AllowPrivateAccess = "true"))

@@ -8,6 +8,7 @@
 #include "AegisOdyssey/Character/AOHeroComponent.h"
 #include "GameplayAbilitySpec.h"
 #include "Abilities/Tasks/AbilityTask.h"
+#include "AOMeleeWeaponTrace.h"
 #include "GA_LightAttack.generated.h"
 
 class UAOWeaponDefinition;
@@ -17,7 +18,6 @@ class UAbilityTask_PlayMontageAndWait;
 class UAT_WaitMovementInput;
 class UAT_WaitRotateToDirection;
 class UAT_WaitCombatHit;
-class USceneComponent;
 /**
  * 轻攻击参数对象
  * 通过GameplayEvent的OptionalObject传递给GA_LightAttack
@@ -63,8 +63,7 @@ struct FLightAttackTargetData : public FGameplayAbilityTargetData
 	TObjectPtr<const UAOWeaponInstance> DataWeaponInstance;
 
 	/**
-	 * 获取脚本结构体类型
-	 * @return 返回FLightAttackTargetData的静态结构体
+	 * 供 GAS 识别事件负载的实际类型，让轻击能力能在读取参数前确认负载格式。
 	 */
 	virtual UScriptStruct* GetScriptStruct() const override
 	{
@@ -126,9 +125,14 @@ class AEGISODYSSEY_API UGA_LightAttack : public UAOGameplayAbility
 
 public:
 	UGA_LightAttack(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+	// 角色满足通用能力限制并装备了武器时，才允许尝试轻击。
 	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags = nullptr, const FGameplayTagContainer* TargetTags = nullptr, FGameplayTagContainer* OptionalRelevantTags = nullptr) const override;
+	// 用当前武器执行本次轻击请求。动作数据缺失或武器已变更时取消能力。
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	// 正常结束和取消共用此入口，清理本次输入、转向和命中任务。
 	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+
+	// 动画通知写入的伤害窗口标签。命中任务监听它的开关，并在窗口内采样武器。
 	UPROPERTY(EditAnywhere , BlueprintReadOnly)
 	FGameplayTag ListenAttackActionTag;
 
@@ -156,7 +160,11 @@ protected:
 
 private:
 	void GetCombatWindowTagsFromMontage(UAnimMontage* InMontage, TArray<FGameplayTag>& OutTags);
+	// 起手读取瞄准并尝试武器距离辅助，再让转向任务平滑朝向结果。
 	void SetCharacterRotationToAttackDirection();
+
+	// 本次轻击可用的动画位移比例。起手计算，蒙太奇任务播放时应用并负责恢复。
+	float AttackRootMotionScale = 1.0f;
 	UAOWeaponInstance* GetAOWeaponInstance() const;
 	UAOWeaponDefinition* GetAOWeaponDefinition() const;
 
@@ -200,9 +208,6 @@ private:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LightAttack", meta = (AllowPrivateAccess = "true"))
 	float StartTime;
 	
-	UPROPERTY()
-	TWeakObjectPtr<const UAOWeaponInstance> WeaponInstance;
-
 };
 
 
@@ -211,8 +216,9 @@ class AEGISODYSSEY_API UAT_WaitCombatHit : public UAbilityTask
 {
 	GENERATED_BODY()
 public:
+	// 攻击开始时绑定当次武器与动画窗口，让后续采样只追踪这次挥动的网格。
 	virtual void Activate() override;
-	virtual void TickTask(float DeltaTime) override;
+	// 任务结束时同时解除通知与世界帧末采样，确保打断或卸装后不会继续结算。
 	virtual void OnDestroy(bool bInOwnerFinished) override;
 	
 	UAT_WaitCombatHit(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
@@ -221,27 +227,26 @@ public:
 	static UAT_WaitCombatHit* WaitCombatHit(UGA_LightAttack* OwningAbility,UAOWeaponInstance* WeaponInstance);
 	
 private:
-	// 批量处理命中结果
-	void ProcessHitsBatch();
-	void BeginHitWindow();
-	void EndHitWindow();
+	// 角色和装备完成本帧更新后，按当前打开的伤害窗口收集实体武器覆盖的目标并结算。
+	void SampleHitsAfterActorTick();
+	// 将单个动画伤害窗口的本帧碰撞汇入战斗结算，并登记该窗口已命中的目标。
+	void ProcessHitsBatch(TSet<TObjectKey<AActor>>& WindowTargets);
+	// 接收本角色动画的伤害窗口边界，匹配到当前攻击后更新对应伤害段。
+	void OnHitWindowChanged(const FAOMeleeWindowNotify& Notification);
 protected:
 	UPROPERTY()
 	TWeakObjectPtr<UAOWeaponInstance> Weapon;
 	TWeakObjectPtr<UGA_LightAttack> LightAttack;
 private:
-	UPROPERTY()
-	TArray<UStaticMeshComponent*> CacheStaticMeshComponents;
-	UPROPERTY()
-	TArray<USkeletalMeshComponent*> CacheSkeletalMeshComponents;
-	TMap<TObjectKey<USceneComponent>, FVector> PreviousTraceStartByComponent;
-	TMap<TObjectKey<USceneComponent>, FVector> PreviousTraceEndByComponent;
+	// 本次挥动的武器网格与窗口采样历史，由任务驱动，命中结果汇入同一批次。
+	FAOMeleeWeaponTrace WeaponTrace;
+
+	// 本次攻击在角色能力系统上的动画窗口订阅。任务结束时用它解除监听。
+	FDelegateHandle HitWindowChangedHandle;
 
 	// 预分配的命中结果数组，用于批量处理
 	TArray<FHitResult> HitResultPool;
 	// 预分配的目标数组，用于去重
 	TArray<AActor*> UniqueTargetsPool;
 	TMap<TObjectKey<AActor>, FHitResult> FirstHitResultByTargetPool;
-	TSet<TObjectKey<AActor>> HitTargetsInActiveWindow;
-	bool bWasHitWindowActiveLastTick = false;
 };

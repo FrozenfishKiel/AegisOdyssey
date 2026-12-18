@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "AOAbilitySystem.h"
+#include "AegisOdyssey/SkillSystem/Core/AOSkillInstance.h"
 
 #include "AOGlobalAbilitySystem.h"
 #include "NativeGameplayTags.h"
@@ -291,6 +292,31 @@ void UAOAbilitySystem::ProcessAbilityInput(float DeltaTime, bool bGamePaused)
 	InputPressedSpecHandles.Reset();
 	InputReleasedSpecHandles.Reset();
 	InputStartedSpecHandles.Reset();
+}
+
+// 失败时从授予条目识别技能实例，再完成 GAS 原有的失败通知，并对技能观察者报告。
+void UAOAbilitySystem::NotifyAbilityFailed(FGameplayAbilitySpecHandle Handle, UGameplayAbility* Ability, const FGameplayTagContainer& FailureReason)
+{
+	const FGameplayAbilitySpec* Spec = FindAbilitySpecFromHandle(Handle);
+	TWeakObjectPtr<UAOSkillInstance> Skill = Spec ? Cast<UAOSkillInstance>(Spec->SourceObject.Get()) : nullptr;
+	// 父类会同步通知其他监听者，重入激活可能重写 ASC 的失败标签缓存。
+	const FGameplayTagContainer SkillFailureReason = Skill.IsValid() ? FailureReason : FGameplayTagContainer();
+	Super::NotifyAbilityFailed(Handle, Ability, FailureReason);
+	if (const UAOSkillInstance* AttemptedSkill = Skill.Get())
+	{
+		SkillAttemptDelegate.Broadcast(*AttemptedSkill, false, SkillFailureReason);
+	}
+}
+
+// 成功提交时从已激活的能力读取技能实例，然后照常广播 GAS 通知和技能观察结果。
+void UAOAbilitySystem::NotifyAbilityCommit(UGameplayAbility* Ability)
+{
+	TWeakObjectPtr<UAOSkillInstance> Skill = Ability ? Cast<UAOSkillInstance>(Ability->GetCurrentSourceObject()) : nullptr;
+	Super::NotifyAbilityCommit(Ability);
+	if (const UAOSkillInstance* CommittedSkill = Skill.Get())
+	{
+		SkillAttemptDelegate.Broadcast(*CommittedSkill, true, FGameplayTagContainer::EmptyContainer);
+	}
 }
 
 void UAOAbilitySystem::ClearAbilityInput()

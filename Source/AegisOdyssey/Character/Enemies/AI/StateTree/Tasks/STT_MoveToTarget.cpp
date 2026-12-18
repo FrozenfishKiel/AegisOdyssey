@@ -1,14 +1,12 @@
 #include "STT_MoveToTarget.h"
 
+#include "AegisOdyssey/AbilitySystem/Abilities/Attack/Locomotion/GA_NavigationMove.h"
 #include "AegisOdyssey/Player/AAOAIPlayerBotController.h"
-#include "GameplayTaskOwnerInterface.h"
-#include "StateTreeAsyncExecutionContext.h"
 #include "StateTreeExecutionContext.h"
-#include "Tasks/AITask.h"
-#include "Tasks/AITask_MoveTo.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(STT_MoveToTarget)
 
+// Tick 读取事件发生后的目标绑定。导航完成由 GA 推送，节点不会重复发移动命令。
 FSTT_MoveToTarget::FSTT_MoveToTarget()
 {
 	bShouldCallTick = true;
@@ -16,198 +14,63 @@ FSTT_MoveToTarget::FSTT_MoveToTarget()
 	bShouldCopyBoundPropertiesOnExitState = false;
 }
 
+// 进入状态时解析目标，目标失效则把失败交回状态树。
+// 目标有效时按节点配置发出跟随请求，由移动能力寻路并报告结束原因。
 EStateTreeRunStatus FSTT_MoveToTarget::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-	InstanceData.CachedTargetActor = nullptr;
-	InstanceData.MoveToTask = nullptr;
-	InstanceData.TaskOwner = nullptr;
-	// StateTree 的 Owner 可能是 Controller，也可能是 Pawn，
-	// 这里统一解析成真正负责移动的 AIController。
-	InstanceData.AIController = ResolveAIController(Context);
-
-	if (InstanceData.AIController == nullptr)
+	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	AAIController* Controller = FAOStateTreeNavigationMove::ResolveController(Context);
+	AActor* Target = Controller ? ResolveTargetActor(Data, *Controller) : nullptr;
+	if (!IsValid(Target))
 	{
-		UE_LOG(LogStateTree, Warning, TEXT("FSTT_MoveToTarget::EnterState: AIController is missing."));
 		return EStateTreeRunStatus::Failed;
 	}
 
-	InstanceData.TaskOwner = TScriptInterface<IGameplayTaskOwnerInterface>(
-		InstanceData.AIController->FindComponentByInterface(UGameplayTaskOwnerInterface::StaticClass()));
-	if (!InstanceData.TaskOwner)
-	{
-		InstanceData.TaskOwner = InstanceData.AIController;
-	}
-
-	return PerformMoveTask(Context, *InstanceData.AIController);
+	Data.StartedTarget = Target;
+	FAONavigationMoveRequest Request;
+	Request.Path.SetGoalActor(Target);
+	Request.Path.SetNavigationFilter(Data.FilterClass ? Data.FilterClass : Controller->GetDefaultNavigationFilterClass());
+	Request.Path.SetAllowPartialPath(Data.bAllowPartialPath);
+	Request.Path.SetAcceptanceRadius(Data.AcceptableRadius);
+	Request.Path.SetCanStrafe(Data.bAllowStrafe);
+	Request.Path.SetReachTestIncludesAgentRadius(Data.bReachTestIncludesAgentRadius);
+	Request.Path.SetReachTestIncludesGoalRadius(Data.bReachTestIncludesGoalRadius);
+	Request.Path.SetRequireNavigableEndLocation(Data.bRequireNavigableEndLocation);
+	Request.Path.SetProjectGoalLocation(Data.bProjectGoalLocation);
+	Request.Path.SetUsePathfinding(true);
+	Request.bKeepFollowing = Data.bTrackMovingGoal;
+	Request.bAllowBehaviorCancel = Data.bAllowBehaviorCancel;
+	return Data.Move.Start(Context, *Controller, Request);
 }
 
+// 换人时让旧能力按当前规则收尾。持续追同一个目标的位置变化由导航系统处理。
 EStateTreeRunStatus FSTT_MoveToTarget::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-
-	if (InstanceData.AIController == nullptr)
+	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	AAIController* Controller = FAOStateTreeNavigationMove::ResolveController(Context);
+	if (Data.bTrackTargetActorChanges && Data.bAllowBehaviorCancel && Controller
+		&& ResolveTargetActor(Data, *Controller) != Data.StartedTarget.Get())
 	{
-		return EStateTreeRunStatus::Failed;
+		Data.Move.Stop();
 	}
-
-	AActor* ResolvedTargetActor = ResolveTargetActor(Context);
-	if (ResolvedTargetActor == nullptr)
-	{
-		UE_LOG(LogStateTree, Warning, TEXT("FSTT_MoveToTarget::Tick: TargetActor is missing."));
-		return EStateTreeRunStatus::Failed;
-	}
-
-	// bTrackMovingGoal 只负责“同一个目标在移动时持续更新位置”。
-	// 如果这里连目标 Actor 引用都变了，说明已经从旧目标切到新目标，
-	// 那就要整条 Move 请求重建一次，而不是只沿用旧请求继续追。
-	if (InstanceData.bTrackTargetActorChanges && ResolvedTargetActor != InstanceData.CachedTargetActor)
-	{
-		UE_LOG(LogStateTree, Log, TEXT("FSTT_MoveToTarget::Tick: CurrentTarget changed from %s to %s, restarting move."),
-			*GetNameSafe(InstanceData.CachedTargetActor),
-			*GetNameSafe(ResolvedTargetActor));
-		return PerformMoveTask(Context, *InstanceData.AIController);
-	}
-
-	if (InstanceData.MoveToTask == nullptr)
-	{
-		return EStateTreeRunStatus::Failed;
-	}
-
 	return EStateTreeRunStatus::Running;
 }
 
+// 释放状态对请求的引用及目标。能力接受取消时，负责取消 GT 和触发结束回调。
 void FSTT_MoveToTarget::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-
-	if (InstanceData.MoveToTask && InstanceData.MoveToTask->GetState() != EGameplayTaskState::Finished)
-	{
-		UE_LOG(LogStateTree, Log, TEXT("FSTT_MoveToTarget::ExitState: Canceling active move task."));
-		InstanceData.MoveToTask->ExternalCancel();
-	}
-
-	InstanceData.MoveToTask = nullptr;
-	InstanceData.CachedTargetActor = nullptr;
-	InstanceData.TaskOwner = nullptr;
+	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	Data.StartedTarget.Reset();
+	Data.Move.Stop();
 }
 
-AActor* FSTT_MoveToTarget::ResolveTargetActor(FStateTreeExecutionContext& Context) const
+// 显式绑定抢占控制器感知目标。缺少绑定和控制器感知接口时返回空，交给入口处理。
+AActor* FSTT_MoveToTarget::ResolveTargetActor(const FInstanceDataType& Data, AAIController& Controller)
 {
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-	if (InstanceData.TargetActor != nullptr)
+	if (Data.TargetActor)
 	{
-		return InstanceData.TargetActor;
+		return Data.TargetActor;
 	}
-
-	// 如果 StateTree 没有外部绑定目标，就直接读取控制器当前维护的 CurrentTarget。
-	if (AAOAIPlayerBotController* AOAIController = Cast<AAOAIPlayerBotController>(InstanceData.AIController))
-	{
-		return AOAIController->GetCurrentTarget();
-	}
-
-	return nullptr;
-}
-
-AAIController* FSTT_MoveToTarget::ResolveAIController(const FStateTreeExecutionContext& Context) const
-{
-	AActor* OwnerActor = Cast<AActor>(Context.GetOwner());
-	if (OwnerActor == nullptr)
-	{
-		return nullptr;
-	}
-
-	if (AAIController* DirectController = Cast<AAIController>(OwnerActor))
-	{
-		return DirectController;
-	}
-
-	if (APawn* OwnerPawn = Cast<APawn>(OwnerActor))
-	{
-		return Cast<AAIController>(OwnerPawn->GetController());
-	}
-
-	return nullptr;
-}
-
-EStateTreeRunStatus FSTT_MoveToTarget::PerformMoveTask(FStateTreeExecutionContext& Context, AAIController& AIController) const
-{
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-	AActor* TargetActor = ResolveTargetActor(Context);
-	if (TargetActor == nullptr)
-	{
-		UE_LOG(LogStateTree, Warning, TEXT("FSTT_MoveToTarget::PerformMoveTask: No target actor available."));
-		return EStateTreeRunStatus::Failed;
-	}
-
-	FAIMoveRequest MoveRequest;
-	MoveRequest.SetGoalActor(TargetActor);
-	MoveRequest.SetNavigationFilter(InstanceData.FilterClass ? InstanceData.FilterClass : AIController.GetDefaultNavigationFilterClass());
-	MoveRequest.SetAllowPartialPath(InstanceData.bAllowPartialPath);
-	// 这是最核心的调参项之一：
-	// 规定“离目标多近就算到达”，从而决定 MoveTo 何时成功结束。
-	MoveRequest.SetAcceptanceRadius(InstanceData.AcceptableRadius);
-	MoveRequest.SetCanStrafe(InstanceData.bAllowStrafe);
-	MoveRequest.SetReachTestIncludesAgentRadius(InstanceData.bReachTestIncludesAgentRadius);
-	MoveRequest.SetReachTestIncludesGoalRadius(InstanceData.bReachTestIncludesGoalRadius);
-	MoveRequest.SetRequireNavigableEndLocation(InstanceData.bRequireNavigableEndLocation);
-	MoveRequest.SetProjectGoalLocation(InstanceData.bProjectGoalLocation);
-	MoveRequest.SetUsePathfinding(true);
-
-	if (!MoveRequest.IsValid())
-	{
-		UE_LOG(LogStateTree, Warning, TEXT("FSTT_MoveToTarget::PerformMoveTask: Move request is invalid for target %s."), *GetNameSafe(TargetActor));
-		return EStateTreeRunStatus::Failed;
-	}
-
-	if (InstanceData.MoveToTask == nullptr)
-	{
-		InstanceData.MoveToTask = UAITask::NewAITask<UAITask_MoveTo>(AIController, *InstanceData.TaskOwner);
-	}
-
-	if (InstanceData.MoveToTask == nullptr)
-	{
-		UE_LOG(LogStateTree, Warning, TEXT("FSTT_MoveToTarget::PerformMoveTask: Failed to create UAITask_MoveTo."));
-		return EStateTreeRunStatus::Failed;
-	}
-
-	// 这个 State 存活期间尽量复用同一个 UAITask_MoveTo，
-	// 只刷新它内部的 MoveRequest，避免反复新建底层 Task 对象。
-	InstanceData.MoveToTask->SetUp(&AIController, MoveRequest);
-	InstanceData.MoveToTask->SetContinuousGoalTracking(InstanceData.bTrackMovingGoal);
-	InstanceData.CachedTargetActor = TargetActor;
-
-	const bool bIsGameplayTaskAlreadyActive = InstanceData.MoveToTask->IsActive();
-	if (bIsGameplayTaskAlreadyActive)
-	{
-		// 如果底层 Task 已经在跑，就直接让它立刻执行这次更新后的 Move 请求，
-		// 而不是把 Task 整个重新激活一遍。
-		InstanceData.MoveToTask->ConditionalPerformMove();
-	}
-	else
-	{
-		InstanceData.MoveToTask->ReadyForActivation();
-	}
-
-	if (!bIsGameplayTaskAlreadyActive)
-	{
-		if (InstanceData.MoveToTask->GetState() == EGameplayTaskState::Finished)
-		{
-			return InstanceData.MoveToTask->WasMoveSuccessful() ? EStateTreeRunStatus::Succeeded : EStateTreeRunStatus::Failed;
-		}
-
-		// 只在第一次激活这个 Task 对象时绑定完成回调。
-		// 后续移动成功 / 失败时，由底层路径跟随结果异步通知 StateTree 收尾。
-		InstanceData.MoveToTask->OnMoveTaskFinished.AddLambda(
-			[WeakContext = Context.MakeWeakExecutionContext()](TEnumAsByte<EPathFollowingResult::Type> Result, AAIController* Controller)
-			{
-				WeakContext.FinishTask(Result == EPathFollowingResult::Success ? EStateTreeFinishTaskType::Succeeded : EStateTreeFinishTaskType::Failed);
-			});
-	}
-
-	UE_LOG(LogStateTree, Log, TEXT("FSTT_MoveToTarget::PerformMoveTask: Moving toward %s with acceptance radius %.2f."),
-		*GetNameSafe(TargetActor),
-		InstanceData.AcceptableRadius);
-
-	return EStateTreeRunStatus::Running;
+	const AAOAIPlayerBotController* BotController = Cast<AAOAIPlayerBotController>(&Controller);
+	return BotController ? BotController->GetCurrentTarget() : nullptr;
 }

@@ -5,183 +5,82 @@
 
 #include "AbilitySystemBlueprintLibrary.h"
 #include "AOEquipmentInstance.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/AbilitySystem/AOAbilitySet.h"
 #include "AegisOdyssey/AbilitySystem/AOAbilitySystem.h"
 #include "AegisOdyssey/Equipment/AOEquipmentDefinition.h"
+#include "AegisOdyssey/Equipment/Weapons/AOWeaponDefinition.h"
 #include "AegisOdyssey/Equipment/Weapons/AOWeaponInstance.h"
-#include "Engine/World.h"
-#include "TimerManager.h"
-#include "Net/UnrealNetwork.h"
-#include "Tests/ToolMenusTestUtilities.h"
+#include "AOQuickBarComponent.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AOWeaponManagerComponent)
 UAOWeaponManagerComponent::UAOWeaponManagerComponent(const FObjectInitializer& ObjectInitializer)
 	:Super(ObjectInitializer)
 {
-	
+	SetIsReplicatedByDefault(true);
 }
 
-//May Run From QuickBarComponent.
-void UAOWeaponManagerComponent::OnItemUse(FAOInventoryEntry& TargetItem)
+void UAOWeaponManagerComponent::Equip(UAOEquipmentInstance& Equipment)
 {
-	if (TargetItem.Instance && !bIsUse)
+	const UAOEquipmentDefinition* Definition = CastChecked<UAOEquipmentDefinition>(Equipment.GetItemCDO());
+	if (UAOAbilitySystem* ASC = Cast<UAOAbilitySystem>(UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(GetOwner())))
 	{
-		EquipItem(TargetItem);
-	}
-	else if (bIsUse)
-	{
-		UnequipItem(TargetItem);
-	}
-}
-//May Run From QuickBarComponent.
-void UAOWeaponManagerComponent::OnItemUnUse(FAOInventoryEntry& TargetItem)
-{
-	if (TargetItem.Instance)
-	{
-		UnequipItem(TargetItem);
-	}
-}
-
-
-void UAOWeaponManagerComponent::EquipItem(
-	FAOInventoryEntry& InEquipment)
-{
-	if (CurrentWeaponInstance) return;  //CurrentWeaponInstance为空时再来
-
-	UAOInventoryItemInstance* EquipmentInstance = InEquipment.Instance;
-	CurrentWeaponInstance = Cast<UAOEquipmentInstance>(EquipmentInstance);
-	if (!CurrentWeaponInstance) return;
-
-
-	APawn* CurrentWeaponOwnerPawn = Cast<APawn>(CurrentWeaponInstance->GetOuter());
-	UAOEquipmentDefinition* EquipmentCDO = Cast<UAOEquipmentDefinition>(CurrentWeaponInstance->ItemCDO);
-	if (!EquipmentCDO) return;
-
-	if (UAOAbilitySystem* ASC = Cast<UAOAbilitySystem>( UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(CurrentWeaponOwnerPawn)))
-	{
-		if (GetOwner()->HasAuthority())
+		for (const UAOAbilitySet* AbilitySet : Definition->GetAbilitySetsToGrant())
 		{
-			//赋予能力和效果
-			for (const TObjectPtr<UAOAbilitySet>& AbilitySet : EquipmentCDO->GetAbilitySetsToGrant())
+			if (AbilitySet)
 			{
-				AbilitySet->GiveToAbilitySystem(ASC,&InEquipment.GrantedHandles,CurrentWeaponInstance);
+				AbilitySet->GiveToAbilitySystem(ASC, &GrantedHandles, &Equipment);
 			}
 		}
 	}
-	//先赋予能力，再装备物品
-	
-	CurrentWeaponInstance->OnEquiped();
-
-	if (GetOwner()->HasAuthority())
-	{
-		CurrentWeaponInstance->SpawnEquipmentActors(EquipmentCDO->ActorToSpawn);  //生成武器
-		if (IsUsingRegisteredSubObjectList() && IsReadyForReplication())
-		{
-			AddReplicatedSubObject(InEquipment.Instance);
-		}
-	}
-	
-	Weapon = InEquipment;  //保存当前信息
-	
-	bIsUse = true;
+	Equipment.OnEquiped(GetPawn<APawn>());
+	Equipment.SpawnEquipmentActors(Definition->ActorToSpawn);
 }
 
-void UAOWeaponManagerComponent::UnequipItem(FAOInventoryEntry& InItem)
+void UAOWeaponManagerComponent::Unequip(UAOEquipmentInstance& Equipment)
 {
-	if (!CurrentWeaponInstance) return;
-	//if (CurrentWeaponInstance == ItemInstance) return;
-
-	CurrentWeaponInstance->OnUnEquiped(); //先移除效果和技能再取消装备
-
-	if (APawn* WeaponOwnerPawn = Cast<APawn>(GetOuter()))
+	// Cancel only weapon attacks before dismantling their equipment features.
+	UAOAbilitySystem* ASC = Cast<UAOAbilitySystem>(UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(GetOwner()));
+	if (Equipment.IsA<UAOWeaponInstance>() && ASC)
 	{
-		if (GetOwner()->HasAuthority())
-		{
-			if (UAOAbilitySystem* SourceASC = Cast<UAOAbilitySystem>(UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(WeaponOwnerPawn)))
-			{
-				// 武器虽然不纳入正式装备槽，但它授予出去的 GE 也可能带堆叠语义。
-				// 因此这里和正式装备保持一致，只要走“卸下这件来源物”的回收路径，
-				// 就统一按 stack-aware 语义移除，避免把同类可堆叠效果整条误删。
-				// 武器来源属性集现在改回角色常驻的 UAOWeaponAttributeSet，
-				// 卸下时只回收这件武器授予出去的能力和效果，不再处理 AttributeSet 的存在性。
-				InItem.GrantedHandles.TakeFromAbilitySystemStackAware(SourceASC);
-			}
-		}
+		FGameplayTagContainer AttackTags;
+		AttackTags.AddTag(AOGameplayTags::Input_LightAttack);
+		AttackTags.AddTag(AOGameplayTags::Input_HeavyAttack);
+		ASC->CancelAbilities(&AttackTags);
 	}
-
-	if (GetOwner()->HasAuthority())
+	Equipment.OnUnEquiped(GetPawn<APawn>());
+	if (ASC)
 	{
-		CurrentWeaponInstance->DestoryEquipmentActors();  //移除生成的Actor
-	
-		if (IsUsingRegisteredSubObjectList() && IsReadyForReplication())
-		{
-			RemoveReplicatedSubObject(InItem.Instance);
-		}
-		CurrentWeaponInstance = nullptr;//GC回收
+		GrantedHandles.TakeFromAbilitySystemStackAware(ASC);
 	}
-	Weapon = nullptr;
-	bIsUse = false;
+	GrantedHandles = FAOAbilitySet_GrantedHandles();
+	Equipment.DestoryEquipmentActors();
 }
 
-void UAOWeaponManagerComponent::OnRep_CurrentWeaponInstance(UAOEquipmentInstance* LastWeaponInstance)
+UAOWeaponInstance* UAOWeaponManagerComponent::FindEquippedWeapon(const AActor* Actor)
 {
-	if (LastWeaponInstance && LastWeaponInstance != CurrentWeaponInstance)
+	// 库存实例可能还在背包里。从装备组件读取当前实例，再确认它的定义是武器。
+	const UAOWeaponManagerComponent* Manager = Actor ? Actor->FindComponentByClass<UAOWeaponManagerComponent>() : nullptr;
+	UAOWeaponInstance* WeaponInstance = Manager ? Cast<UAOWeaponInstance>(Manager->GetCurrentWeaponInstance()) : nullptr;
+	if (!IsValid(WeaponInstance) || !Cast<UAOWeaponDefinition>(WeaponInstance->GetItemCDO()))
 	{
-		LastWeaponInstance->OnUnEquiped();
+		return nullptr;
 	}
 
-	if (CurrentWeaponInstance)
+	// 装备实例和武器实体在客户端分开复制，由负责生成实体的服务器确认已经挂接成功。
+	if (Actor->HasAuthority() && !WeaponInstance->GetSpawnedActors().ContainsByPredicate([Actor](const AActor* SpawnedActor)
 	{
-		CurrentWeaponInstance->OnEquiped();
+		return IsValid(SpawnedActor) && SpawnedActor->GetAttachParentActor() == Actor;
+	}))
+	{
+		return nullptr;
 	}
+
+	return WeaponInstance;
 }
 
-void UAOWeaponManagerComponent::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
+UAOEquipmentInstance* UAOWeaponManagerComponent::GetCurrentWeaponInstance() const
 {
-	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME(ThisClass,CurrentWeaponInstance);
-	DOREPLIFETIME(ThisClass , bIsUse);
-	DOREPLIFETIME(ThisClass , Weapon);
-}
-
-void UAOWeaponManagerComponent::ChangedItemOnSlot(const int32 ChangedIndex, const int32 CurrentIndex, TArray<FAOInventoryEntry>* Slots)
-{
-	if (Slots == nullptr || Slots->IsEmpty() || !Slots->IsValidIndex(CurrentIndex))
-	{
-		if (Weapon.Instance)
-		{
-			UnequipItem(Weapon);
-		}
-
-		return;
-	}
-
-	const UAOInventoryItemInstance* EquippedInstance = Weapon.Instance;
-	FAOInventoryEntry& CurrentSlotEntry = (*Slots)[CurrentIndex];
-	const UAOInventoryItemInstance* CurrentSlotInstance = CurrentSlotEntry.Instance;
-	const bool bCurrentSlotStillHoldsEquippedInstance =
-		EquippedInstance != nullptr && CurrentSlotInstance == EquippedInstance;
-
-	if (ChangedIndex == CurrentIndex)
-	{
-		if (EquippedInstance == nullptr)
-		{
-			EquipItem(CurrentSlotEntry);
-			return;
-		}
-	}
-
-	if (EquippedInstance != nullptr && !bCurrentSlotStillHoldsEquippedInstance)
-	{
-		UnequipItem(Weapon);
-
-		if (CurrentSlotEntry.Instance != nullptr)
-		{
-			EquipItem(CurrentSlotEntry);
-		}
-	}
-}
-
-void UAOWeaponManagerComponent::OnRep_Weapon()
-{
+	const UAOQuickBarComponent* Bar = GetOwner()->FindComponentByClass<UAOQuickBarComponent>();
+	return Bar ? Cast<UAOEquipmentInstance>(Bar->GetHeldItem()) : nullptr;
 }

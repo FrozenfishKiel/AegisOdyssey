@@ -20,12 +20,35 @@ class AEGISODYSSEY_API UAOAILogicStateTreeComponentBase : public UAOStateTreeCom
 public:
 	UAOAILogicStateTreeComponentBase();
 
+	// 只在本轮行为有效时接收技能请求。停树后的迟到提交返回失败。
+	bool ReceiveSkillRequest(const FAOAISkillRequest& Request);
+
+	// 决策用行为当前持有的同类请求数判断共存上限，避免另建一份计数。
+	int32 CountSkillRequests(FGameplayTag IntentTag, const UAOSkillInstance& Skill) const;
+
+	// 供 StateTree 分支检查有没有本状态可处理的技能请求。
+	bool HasSkillRequest(FGameplayTag IntentTag) const;
+
+	// 在分支开始处理时取出最早的请求并释放名额。实际发动结果由 GAS 观察。
+	bool TakeSkillRequest(FGameplayTag IntentTag, FAOAISkillRequest& OutRequest);
+
+	// 清掉旧战斗或旧树生命周期内仍待处理的技能请求。
+	void ClearSkillRequests();
+
+	// 只在有 AI 接管且尚未加入工作队时启动，同时订阅这轮库存决策。
+	virtual void StartLogic() override;
+
+	// 撤销尚未执行的请求并释放本轮订阅和任务占用的现场。
+	virtual void StopLogic(const FString& Reason) override;
+
+	// 与首次启动共用身份检查，已入队或失去控制时拒绝重启敌人树。
+	virtual void RestartLogic() override;
+
 protected:
-	virtual void BeginPlay() override;
+	// 在引擎校验前补齐蓝图提供的默认行为资产。
 	virtual void InitializeComponent() override;
+	// 卸载行为组件时撤销未处理请求并解除库存监听。
 	virtual void UninitializeComponent() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
-	virtual void FullReset() override;
 
 	void ApplyDefaultStateTreeIfNeeded();
 	void BindInventoryDecisionEvents();
@@ -34,6 +57,7 @@ protected:
 	bool TryDispatchSubmittedInventoryDecisionEvent(const FAOAIInventoryDecisionResult& SubmittedInventoryDecision);
 
 public:
+	// 在本轮更新结束后清理自然结束的树，或交付启动期间产生的库存事件。
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType,
 	                           FActorComponentTickFunction* ThisTickFunction) override;
 
@@ -51,4 +75,7 @@ protected:
 
 	UPROPERTY(Transient)
 	FAOAIInventoryDecisionResult PendingSubmittedInventoryDecisionEvent;
+
+	// 已交给本行为组件而尚未开始执行的请求，状态树按编排选择什么时候取用。
+	TArray<FAOAISkillRequest> SkillRequests;
 };

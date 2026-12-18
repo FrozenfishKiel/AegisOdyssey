@@ -3,11 +3,16 @@
 #include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
 #include "Abilities/Tasks/AbilityTask_WaitInputRelease.h"
 #include "AbilitySystemComponent.h"
+#include "AbilitySystemBlueprintLibrary.h"
+#include "AegisOdyssey/Character/CombatInterface.h"
+#include "AegisOdyssey/Equipment/AOWeaponManagerComponent.h"
 #include "GameplayCueManager.h"
 #include "AegisOdyssey/AOLogChannels.h"
+#include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/AOStateTags.h"
 #include "AegisOdyssey/AOHarvestCueTags.h"
 #include "AegisOdyssey/Harvest/Core/AOHarvestableComponent.h"
+#include "AegisOdyssey/Character/AOAllyWork.h"
 #include "AegisOdyssey/Harvest/Core/AOHarvestableActor.h"
 #include "AegisOdyssey/Harvest/Cue/AOHarvestGameplayCueNotify_Burst.h"
 #include "AegisOdyssey/Harvest/Definition/AOHarvestToolDefinition.h"
@@ -58,6 +63,7 @@ namespace
 UGA_Harvest::UGA_Harvest(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	SetAssetTags(FGameplayTagContainer(AOGameplayTags::Ability_Behavior_InterruptibleByCombat));
 	ActivationPolicy = EAOAbilityActivationPolicy::WhileInputActive;
 	HarvestHitWindowTag = AOStateTags::State_Harvest_HitWindow;
 	Montage = nullptr;
@@ -77,7 +83,11 @@ bool UGA_Harvest::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, co
 		return false;
 	}
 
-	return GetAvatarActorFromActorInfo() != nullptr;
+	// 角色仍按住工具时可能自动连挥。上一个目标耗尽或开始赶路后，不再允许旧输入启动新动作。
+	const auto* Avatar = GetAvatarActorFromActorInfo();
+	if (!Avatar) return false;
+	const auto* Work = Avatar->FindComponentByClass<UAOAllyWork>();
+	return !Work || (Work->bToolHeld && Work->AllowsHit(Work->Target.Get()));
 }
 
 void UGA_Harvest::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
@@ -85,8 +95,8 @@ void UGA_Harvest::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 {
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
 
-	bHasValidHarvestContext = ExtractHarvestTargetData(TriggerEventData, CurrentHarvestTargetData);
-	if (!bHasValidHarvestContext)
+	// 只在取得完整请求和蒙太奇后安装输入与采样任务。缺失时直接取消，不沿用上一次挥击的配置。
+	if (!ExtractHarvestTargetData(TriggerEventData, CurrentHarvestTargetData))
 	{
 		UE_LOG(LogAegisOdysseyAbilitySystem, Warning, TEXT("UGA_Harvest::ActivateAbility: Missing valid harvest target data."));
 		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
@@ -133,6 +143,13 @@ void UGA_Harvest::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const
 void UGA_Harvest::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
 	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
 {
+	// 动画任务可能在取消通知中先结束能力，GAS 随后还会请求结束。已结束或正在结束时跳过重复清理。
+	// 先停掉松手、动画和命中监听，再清空命中窗口与工具快照。
+	if (!IsActive() || !IsEndAbilityValid(Handle, ActorInfo))
+	{
+		return;
+	}
+
 	if (WaitInputReleaseTask)
 	{
 		WaitInputReleaseTask->EndTask();
@@ -153,7 +170,6 @@ void UGA_Harvest::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGam
 
 	ClearHarvestWindowTag();
 
-	bHasValidHarvestContext = false;
 	CurrentHarvestTargetData = FAOHarvestTargetData();
 	Montage = nullptr;
 	PlayRate = 1.0f;
@@ -253,8 +269,8 @@ void UGA_Harvest::PlayHarvestMontage()
 		HarvestMontageTask = nullptr;
 	}
 
-	// Ability 只负责维持这次挥击动作生命周期。
-	// 真正的采集结算会等蒙太奇里的 UAOHarvestWindow 打开命中窗后，再由等待任务提交一次采集命中。
+	// 播放任务管理这一挥的起止。蒙太奇通知控制采集窗口，命中任务在窗内读取工具插槽。
+	// 创建失败、播放结束或中途打断都要结束能力，以便解除帧末采样。
 	HarvestMontageTask = UAbilityTask_PlayMontageAndWait::CreatePlayMontageAndWaitProxy(
 		this,
 		FName("PlayHarvestMontage"),
@@ -290,11 +306,9 @@ void UGA_Harvest::ClearHarvestWindowTag()
 	}
 }
 
-bool UGA_Harvest::ResolveHarvestTargetFromHitContext(FAOHarvestHitContext& InOutHitContext) const
+bool UGA_Harvest::ResolveHarvestTargetFromHitContext(FAOHarvestHitContext& InOutHitContext, bool bDrawTrace) const
 {
-	// 这里做的是“命中窗口里的真实目标发现”。
-	// 采集主链不再依赖状态树或交互系统预先给出正式目标，
-	// 而是用这次挥击自己的轨迹和工具参数直接找出本次真正打到的对象。
+	// 按工具配置的半径扫过一条路径，忽略挥击者自身。只检查首个阻挡物，避免越过它查找资源。
 	const UAOHarvestToolFragment* ToolFragment = InOutHitContext.RuntimeContext.ToolFragment.Get();
 	AActor* HarvesterActor = InOutHitContext.HarvesterActor.Get();
 	UWorld* World = HarvesterActor ? HarvesterActor->GetWorld() : nullptr;
@@ -303,14 +317,11 @@ bool UGA_Harvest::ResolveHarvestTargetFromHitContext(FAOHarvestHitContext& InOut
 		return false;
 	}
 
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(AOHarvestAcquireTarget), false);
-	QueryParams.AddIgnoredActor(HarvesterActor);
-
 	FHitResult HitResult;
 	const FAOHarvestHitCheckConfig& HitCheckConfig = ToolFragment->HitCheckConfig;
 	TArray<AActor*> ActorsToIgnore;
 	ActorsToIgnore.Add(HarvesterActor);
-	const EDrawDebugTrace::Type DrawDebugType = bEnableHarvestDebugDraw ? EDrawDebugTrace::ForDuration : EDrawDebugTrace::None;
+	const EDrawDebugTrace::Type DrawDebugType = bDrawTrace ? EDrawDebugTrace::ForDuration : EDrawDebugTrace::None;
 	const bool bHit = UKismetSystemLibrary::SphereTraceSingle(
 		World,
 		InOutHitContext.TraceStart,
@@ -337,6 +348,8 @@ bool UGA_Harvest::ResolveHarvestTargetFromHitContext(FAOHarvestHitContext& InOut
 		return false;
 	}
 
+	// 委派作业只能结算当前选中的范围内资源。撤单或扫到旁边的树都视作未命中。
+	if (auto* Work = HarvesterActor->FindComponentByClass<UAOAllyWork>(); Work && (!Work->bToolHeld || !Work->AllowsHit(HitActor))) return false;
 	UAOHarvestableComponent* HarvestableComponent = nullptr;
 	if (const AAOHarvestableActor* HarvestableActor = Cast<AAOHarvestableActor>(HitActor))
 	{
@@ -435,59 +448,6 @@ bool UGA_Harvest::ResolveHarvestTraceFromTool(FAOHarvestHitContext& InOutHitCont
 	return false;
 }
 
-bool UGA_Harvest::BuildHarvestHitContext(FAOHarvestHitContext& OutHitContext) const
-{
-	if (!bHasValidHarvestContext)
-	{
-		return false;
-	}
-
-	AActor* AvatarActor = GetAvatarActorFromActorInfo();
-	if (AvatarActor == nullptr)
-	{
-		return false;
-	}
-
-	FAOHarvestRuntimeContext RuntimeContext = CurrentHarvestTargetData.RuntimeContext;
-	if (!RebuildToolRuntimeContext(RuntimeContext))
-	{
-		return false;
-	}
-
-	// 这里先构造“这次挥击是从哪里打到哪里”的命中快照。
-	// 这条轨迹必须来自工具自身 socket，和战斗武器判定保持同一思路。
-	OutHitContext = FAOHarvestHitContext();
-	OutHitContext.RuntimeContext = RuntimeContext;
-	OutHitContext.RuntimeContext.TargetActor = nullptr;
-	OutHitContext.RuntimeContext.TargetComponent = nullptr;
-	OutHitContext.HarvesterActor = AvatarActor;
-
-	if (!ResolveHarvestTraceFromTool(OutHitContext))
-	{
-		return false;
-	}
-
-	if (!ResolveHarvestTargetFromHitContext(OutHitContext))
-	{
-		return false;
-	}
-
-	// 命中到了对象还不够；目标组件当前还必须确实允许接受采集请求。
-	return OutHitContext.RuntimeContext.TargetComponent != nullptr
-		&& OutHitContext.RuntimeContext.TargetComponent->CanAcceptHarvestRequest();
-}
-
-void UGA_Harvest::DrawHarvestHitDebugPreview(const FAOHarvestHitContext& HitContext) const
-{
-	const UAOHarvestToolFragment* ToolFragment = HitContext.RuntimeContext.ToolFragment.Get();
-	if (ToolFragment == nullptr)
-	{
-		return;
-	}
-
-	UAOHarvestResolver::DrawHarvestDebugPreview(HitContext, ToolFragment->HitCheckConfig, bEnableHarvestDebugDraw, HarvestDebugDrawDuration);
-}
-
 void UGA_Harvest::ShowHarvestProgressOnScreen(const FAOHarvestHitContext& HitContext, const FAOHarvestResult& HarvestResult) const
 {
 	if (!bShowHarvestProgressOnScreen || GEngine == nullptr || HitContext.RuntimeContext.TargetComponent == nullptr)
@@ -516,7 +476,8 @@ FGameplayCueParameters UGA_Harvest::BuildHarvestCueParameters(const FAOHarvestHi
 	const UAOHarvestableDefinition* HarvestableDefinition) const
 {
 	FGameplayCueParameters CueParameters;
-	CueParameters.Location = HitContext.TraceEnd;
+	// 帧间补扫结束时工具可能已越过资源表面。反馈放在碰撞点，朝向沿用这次扫掠的方向。
+	CueParameters.Location = HitContext.HitLocation;
 	CueParameters.Normal = HitContext.FacingDirection.GetSafeNormal();
 	CueParameters.AbilityLevel = GetAbilityLevel();
 	CueParameters.EffectCauser = GetAvatarActorFromActorInfo();
@@ -527,6 +488,7 @@ FGameplayCueParameters UGA_Harvest::BuildHarvestCueParameters(const FAOHarvestHi
 
 void UGA_Harvest::ExecuteHarvestCue(const FAOHarvestHitContext& HitContext, const FAOHarvestResult& HarvestResult) const
 {
+	// 节点缺少定义时跳过反馈。根据本次是否采尽选择效果，节点多播和采集者各自使用同一个接触点。
 	const UAOHarvestableDefinition* HarvestableDefinition = HitContext.RuntimeContext.TargetComponent != nullptr
 		? HitContext.RuntimeContext.TargetComponent->GetHarvestableDefinition()
 		: nullptr;
@@ -538,14 +500,11 @@ void UGA_Harvest::ExecuteHarvestCue(const FAOHarvestHitContext& HitContext, cons
 	const FGameplayTag CueTag = HarvestResult.bDepletedAfterHit
 		? AOHarvestCueTags::GameplayCue_Harvest_Depleted
 		: AOHarvestCueTags::GameplayCue_Harvest_Hit;
-	const FAOHarvestCueVisualSet& VisualSet = HarvestResult.bDepletedAfterHit
-		? HarvestableDefinition->HarvestDepletedCueVisuals
-		: HarvestableDefinition->HarvestHitCueVisuals;
 	const FGameplayCueParameters CueParameters = BuildHarvestCueParameters(HitContext, HarvestableDefinition);
 	if (HitContext.RuntimeContext.TargetComponent != nullptr)
 	{
 		HitContext.RuntimeContext.TargetComponent->MulticastPlayHarvestCue(
-			FVector_NetQuantize(HitContext.TraceEnd),
+			FVector_NetQuantize(HitContext.HitLocation),
 			FVector_NetQuantizeNormal(HitContext.FacingDirection.GetSafeNormal()),
 			HarvestResult.bDepletedAfterHit);
 	}
@@ -556,34 +515,22 @@ void UGA_Harvest::ExecuteHarvestCue(const FAOHarvestHitContext& HitContext, cons
 	}
 }
 
-void UGA_Harvest::TryProcessHarvestHitOnAuthority()
+void UGA_Harvest::ExecuteHarvestHit(const FAOHarvestHitContext& HitContext, bool bContinuous)
 {
-	// 这个 Ability 仍然是 LocalPredicted。
-	// 客户端负责表现与输入生命周期，真正的采集结算只允许权威端在命中窗内处理。
-	if (!GetAvatarActorFromActorInfo() || !GetAvatarActorFromActorInfo()->HasAuthority())
+	// 任务在权威端取得候选后，节点仍需接受请求。拒绝时既不生成奖励，也不改变节点状态。
+	if (!HitContext.RuntimeContext.TargetComponent->CanAcceptHarvestRequest())
 	{
 		return;
 	}
-
-	ExecuteHarvestHit();
-}
-
-void UGA_Harvest::ExecuteHarvestHit()
-{
-	FAOHarvestHitContext HitContext;
-	if (!BuildHarvestHitContext(HitContext))
-	{
-		UE_LOG(LogAegisOdysseyAbilitySystem, Warning, TEXT("UGA_Harvest::ExecuteHarvestHit: Failed to build hit context."));
-		return;
-	}
-
-	DrawHarvestHitDebugPreview(HitContext);
+	// 连续工具只在显式打开全局采集调试时显示预览和结果，避免线框在镐头前停留多个挥击周期。
+	const bool bForceDraw = !bContinuous && bEnableHarvestDebugDraw;
+	UAOHarvestResolver::DrawHarvestDebugPreview(HitContext, HitContext.RuntimeContext.ToolFragment->HitCheckConfig,
+		bForceDraw, HarvestDebugDrawDuration);
 
 	FAOHarvestResult HarvestResult;
-	if (!UAOHarvestResolver::ResolveHarvestRequest(HitContext, HarvestResult, bEnableHarvestDebugDraw, HarvestDebugDrawDuration))
+	if (!UAOHarvestResolver::ResolveHarvestRequest(HitContext, HarvestResult, bForceDraw, HarvestDebugDrawDuration))
 	{
-		// 走到这里说明“这次挥击确实打到了一个可采对象”，
-		// 但在服务端最终复核里没有通过距离、朝向、遮挡、对象接收规则等校验。
+		// 已经接触到实体，工具与资源是否匹配仍由采集规则决定。
 		UE_LOG(LogAegisOdysseyAbilitySystem, Verbose, TEXT("UGA_Harvest::ExecuteHarvestHit: Request rejected. Reason=%s"),
 			*HarvestResult.RejectReason.ToString());
 		return;
@@ -647,7 +594,8 @@ void UGA_Harvest::ExecuteHarvestHit()
 		HarvestResult.RemainingProgress,
 		HarvestResult.RewardEntries.Num());
 
-	if (HarvestResult.bDepletedAfterHit)
+	// 可作武器的工具要完成整次下挥，不能在高矿石耗尽时截掉余下的近战窗口。
+	if (HarvestResult.bDepletedAfterHit && !bContinuous)
 	{
 		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
 	}
@@ -757,6 +705,12 @@ bool UGA_Harvest::TryCommitHarvestRewards(const FAOHarvestHitContext& HitContext
 
 	if (!UAOInventoryStatics::CanActorFullyAcceptInventoryBatch(HitContext.HarvesterActor, ReceiveBatch))
 	{
+		// 命中已复核过派工目标。仅保留本次拒收的容量需求，不在能力回调内切换状态树或提前扣除资源。
+		if (auto* Work = HitContext.HarvesterActor->FindComponentByClass<UAOAllyWork>())
+		{
+			Work->RejectedRewards.Add(Work->Current, MoveTemp(ReceiveBatch));
+			return false;
+		}
 		UE_LOG(LogAegisOdysseyAbilitySystem, Warning,
 			TEXT("UGA_Harvest::TryCommitHarvestRewards: Harvester cannot fully accept inventory batch. Harvester=%s DefinitionEntryCount=%d"),
 			*GetNameSafe(HitContext.HarvesterActor),
@@ -776,12 +730,6 @@ bool UGA_Harvest::TryCommitHarvestRewards(const FAOHarvestHitContext& HitContext
 	return true;
 }
 
-UAT_WaitHarvestHit::UAT_WaitHarvestHit(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer)
-{
-	bTickingTask = true;
-}
-
 UAT_WaitHarvestHit* UAT_WaitHarvestHit::WaitHarvestHit(UGA_Harvest* OwningAbility)
 {
 	UAT_WaitHarvestHit* Task = NewAbilityTask<UAT_WaitHarvestHit>(OwningAbility);
@@ -793,56 +741,138 @@ void UAT_WaitHarvestHit::Activate()
 {
 	Super::Activate();
 
-	if (!HarvestAbility.IsValid())
+	// 客户端保留预测播放，命中任务直接结束。权威端按本次装备重建工具配置，缺失时不绑定帧末回调。
+	UGA_Harvest* Harvest = HarvestAbility.Get();
+	AActor* Avatar = GetAvatarActor();
+	if (!Harvest || !Avatar || !Avatar->HasAuthority() || !Harvest->RebuildToolRuntimeContext(Harvest->CurrentHarvestTargetData.RuntimeContext))
 	{
 		EndTask();
+		return;
 	}
+
+	// 复用手持装备授予的命中效果。采矿强度只参与节点结算，不作为对人的攻击力。
+	for (const UAOAbilitySet* Set : Harvest->CurrentHarvestTargetData.RuntimeContext.ToolDefinition->GetAbilitySetsToGrant())
+	{
+		if (!Set)
+		{
+			continue;
+		}
+		for (const FAOAbilitySet_MetaGameplayEffect& Meta : Set->MetaGameplayEffects)
+		{
+			if (Meta.GameplayEffect)
+			{
+				MeleeEffects.Add(Meta.GameplayEffect);
+			}
+		}
+	}
+	FAOMeleeWeaponTrace::BindAfterActorTick(*this, FSimpleDelegate::CreateUObject(this, &UAT_WaitHarvestHit::SampleHitsAfterActorTick));
 }
 
-void UAT_WaitHarvestHit::TickTask(float DeltaTime)
+void UAT_WaitHarvestHit::SampleHitsAfterActorTick()
 {
-	Super::TickTask(DeltaTime);
-
-	if (!HarvestAbility.IsValid() || !AbilitySystemComponent.IsValid())
+	// 帧末读取更新后的手腕和工具位置。检测到窗口关闭时清空轨迹与去重记录，使下一挥可再次命中。
+	UGA_Harvest* Harvest = HarvestAbility.Get();
+	AActor* Attacker = GetAvatarActor();
+	if (!Harvest || !Attacker || !AbilitySystemComponent.IsValid())
 	{
 		EndTask();
 		return;
 	}
 
-	const FGameplayTag HarvestWindowTag = HarvestAbility->HarvestHitWindowTag;
-	const bool bIsHitWindowActive = HarvestWindowTag.IsValid()
-		&& AbilitySystemComponent->GetOwnedGameplayTags().HasTagExact(HarvestWindowTag);
-
-	if (!bIsHitWindowActive)
+	if (!AbilitySystemComponent->HasMatchingGameplayTag(Harvest->HarvestHitWindowTag))
 	{
-		if (bWasHitWindowActiveLastTick)
+		PreviousSegment.Reset();
+		HitTargets.Reset();
+		return;
+	}
+
+	// 未配置近战效果的工具每窗只采样一次，第一次挥空也不在后续帧重试。
+	const bool bContinuous = !MeleeEffects.IsEmpty();
+	if (!bContinuous && PreviousSegment.IsSet())
+	{
+		return;
+	}
+
+	// 只有挥击开始时的那件工具仍握在手里才允许采样。切换、卸下或网格失效不能从旧位置补扫。
+	FAOHarvestHitContext Context;
+	Context.HarvesterActor = Attacker;
+	Context.RuntimeContext = Harvest->CurrentHarvestTargetData.RuntimeContext;
+	const UAOWeaponManagerComponent* Manager = Attacker->FindComponentByClass<UAOWeaponManagerComponent>();
+	UAOEquipmentInstance* Tool = Manager ? Manager->GetCurrentWeaponInstance() : nullptr;
+	if (!Tool || Tool != Context.RuntimeContext.ToolInstance.Get() || !Harvest->ResolveHarvestTraceFromTool(Context))
+	{
+		EndTask();
+		return;
+	}
+
+	const float Radius = Context.RuntimeContext.ToolFragment->HitCheckConfig.SweepRadius;
+	const FAOMeleeWeaponTrace::FSegment Segment{Context.TraceStart, Context.TraceEnd};
+	const auto Sweeps = FAOMeleeWeaponTrace::BuildSweeps(Segment, PreviousSegment, Radius);
+	PreviousSegment = Segment;
+	UE_LOG(LogAegisOdysseyAbilitySystem, Verbose,
+		TEXT("[HarvestTrace] Tool=%s Start=%s End=%s Sweeps=%d"),
+		*GetNameSafe(Tool), *Segment.Start.ToCompactString(), *Segment.End.ToCompactString(), Sweeps.Num());
+	if (bContinuous)
+	{
+		// 人物与翻滚原点沿用武器的碰撞筛选。先登记再结算，格挡或反击若打断本次能力就立即停下。
+		TArray<FHitResult> Hits;
+		FAOMeleeWeaponTrace::CollectCombatHits(*Harvest, *Attacker, Sweeps, Radius, Hits, false);
+		for (const FHitResult& Hit : Hits)
 		{
-			bSubmittedHitInCurrentWindow = false;
+			AActor* Target = Hit.GetActor();
+			ICombatInterface* Combat = Cast<ICombatInterface>(Target);
+			if (!Combat || HitTargets.Contains(Target))
+			{
+				continue;
+			}
+
+			HitTargets.Add(Target);
+			FAttackedInfo Info;
+			Info.SourceASC = AbilitySystemComponent.Get();
+			Info.TargetASC = UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(Target);
+			Info.SourceObject = Tool;
+			Info.EffectCauser = Attacker;
+			Info.MetaGameplayEffects = MeleeEffects;
+			Info.HitResult = Hit;
+			Combat->ApplyDamageToTarget(Info);
+			if (!IsActive())
+			{
+				return;
+			}
 		}
-
-		bWasHitWindowActiveLastTick = false;
-		return;
 	}
 
-	bWasHitWindowActiveLastTick = true;
-
-	if (bSubmittedHitInCurrentWindow)
+	// 用同一组路径逐条查询资源，每条路径只检查可见性通道的第一个阻挡物。
+	// 同一节点即使有多个碰撞体也只提交一次，避免背包满时在本窗口内反复抽取奖励。
+	// 持续采样时每秒可能产生数百条调试线，只有主动查看采集碰撞时才绘制它们。
+	const bool bDrawTrace = bContinuous ? UAOHarvestResolver::ShouldDrawHarvestDebug() : Harvest->bEnableHarvestDebugDraw;
+	for (const FAOMeleeWeaponTrace::FSegment& Path : Sweeps)
 	{
-		return;
+		Context.TraceStart = Path.Start;
+		Context.TraceEnd = Path.End;
+		Context.FacingDirection = (Path.End - Path.Start).GetSafeNormal();
+		if (Harvest->ResolveHarvestTargetFromHitContext(Context, bDrawTrace) && !HitTargets.Contains(Context.RuntimeContext.TargetActor.Get()))
+		{
+			HitTargets.Add(Context.RuntimeContext.TargetActor.Get());
+			UE_LOG(LogAegisOdysseyAbilitySystem, Verbose,
+				TEXT("[HarvestTrace] Target=%s Bridge=%d Impact=%s"),
+				*GetNameSafe(Context.RuntimeContext.TargetActor), &Path != &Sweeps[0], *Context.HitLocation.ToCompactString());
+			Harvest->ExecuteHarvestHit(Context, bContinuous);
+			if (!IsActive())
+			{
+				return;
+			}
+		}
 	}
-
-	// 每个采集命中窗只允许提交一次采集命中。
-	// 如果同一段蒙太奇里配置了多个 HarvestWindow，前一个窗口关闭后，
-	// 这里会在下一个窗口重新允许提交。
-	HarvestAbility->TryProcessHarvestHitOnAuthority();
-	bSubmittedHitInCurrentWindow = true;
 }
 
 void UAT_WaitHarvestHit::OnDestroy(bool bInOwnerFinished)
 {
-	HarvestAbility = nullptr;
-	bWasHitWindowActiveLastTick = false;
-	bSubmittedHitInCurrentWindow = false;
+	// 能力结束可能由结算同步触发。先解除帧末回调，再释放单挥数据，防止迟到的碰撞跨到下一次输入。
+	FWorldDelegates::OnWorldPostActorTick.RemoveAll(this);
+	HarvestAbility.Reset();
+	PreviousSegment.Reset();
+	HitTargets.Reset();
+	MeleeEffects.Reset();
 	Super::OnDestroy(bInOwnerFinished);
 }
-

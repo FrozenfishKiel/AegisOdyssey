@@ -1,13 +1,15 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "AOQuickBarComponent.h"
+#include "AegisOdyssey/Inventory/AOInventoryChange.h"
+#include "AegisOdyssey/Inventory/AOInventoryItemDefinition.h"
 #include "NativeGameplayTags.h"
 #include "AegisOdyssey/AOGameplayTags.h"
 #include "AegisOdyssey/Character/AOHeroComponent.h"
 #include "Components/GameFrameworkComponentManager.h"
 #include "AegisOdyssey/Inventory/AOInventoryIteminstance.h"
-#include "AegisOdyssey/Inventory/AOInventoryManagerComponent.h"
+#include "GameFramework/Pawn.h"
 #include "AegisOdyssey/UI/ViewModel/Inventory/MVVM_InventoryMenu.h"
 #include "Net/UnrealNetwork.h"
 
@@ -38,28 +40,14 @@ void UAOQuickBarComponent::BeginPlay()
 
 void UAOQuickBarComponent::BroadCastInventoryChange(const int32 ChangedIndex)
 {
-	Super::BroadCastInventoryChange();
+	Super::BroadCastInventoryChange(ChangedIndex);
 	NotifyLocalQuickBarViewModelChanged();
+}
 
-	if (!InventoryList.Entries.IsValidIndex(ChangedIndex))
-	{
-		return;
-	}
-
-	UAOInventoryManagerComponent* TargetInventoryManager = nullptr;
-	if (UAOInventoryItemInstance* TargetItemInstance = InventoryList.Entries[ChangedIndex].Instance)
-	{
-		TargetInventoryManager = TargetItemInstance->FindTargetInventoryManager();
-	}
-	else if (ChangedIndex == ActivateSlotIndex && GetOwner())
-	{
-		TargetInventoryManager = GetOwner()->FindComponentByClass<UAOInventoryManagerComponent>();
-	}
-
-	if (TargetInventoryManager)
-	{
-		TargetInventoryManager->ChangedItemOnSlot(ChangedIndex, ActivateSlotIndex, &InventoryList.Entries);
-	}
+void UAOQuickBarComponent::RefreshSlotUseAfterCommit()
+{
+	Super::RefreshSlotUseAfterCommit();
+	RefreshSelectedItem(false);
 }
 
 void UAOQuickBarComponent::OnActorInitStateChanged(const FActorInitStateChangedParams& Params)
@@ -112,23 +100,27 @@ void UAOQuickBarComponent::SetActivateIndex_Implementation(int32 NewIndex)
 {
 	UE_LOG(LogTemp, Log, TEXT("UAOQuickBarComponent::SetActivateIndex: NewIndex = %d"), NewIndex);
 
-	if (!InventoryList.Entries.IsValidIndex(NewIndex))
+	if (!HasAuthority() || !InventoryList.Entries.IsValidIndex(NewIndex))
 	{
 		return;
 	}
 
-	if (ActivateSlotIndex == NewIndex)
+	// 从背包进入的选址也随新选择结束。普通持续装备仍沿用其原有的手持生命周期。
+	if (HeldSource != this && HeldItem && HeldItem->IsHeldUseBoundToSelection())
 	{
-		// 同一个槽位再次选中时，按重复使用当前槽位处理。
-		UseItemInSlot(ActivateSlotIndex, ActivateSlotIndex);
-		return;
+		ReleaseHeldItem();
 	}
 
-	const int32 OldIndex = ActivateSlotIndex;
-	ActivateSlotIndex = NewIndex;
-
-	UnUseItemInSlot(NewIndex, OldIndex);
-	UseItemInSlot(OldIndex, ActivateSlotIndex);
+	if (ActivateSlotIndex != NewIndex)
+	{
+		const int32 OldIndex = ActivateSlotIndex;
+		ActivateSlotIndex = NewIndex;
+		if (HeldSource == this && HeldSlot == OldIndex)
+		{
+			ReleaseHeldItem();
+		}
+	}
+	RefreshSelectedItem(true);
 }
 
 void UAOQuickBarComponent::CycleActiveSlotForward()
@@ -179,28 +171,117 @@ void UAOQuickBarComponent::CycleActiveSlotBackward()
 	SetActivateIndex(NewIndex);
 }
 
-void UAOQuickBarComponent::UseItemInSlot(const int32 OldIndex, const int32 NewIndex)
+void UAOQuickBarComponent::RefreshSelectedItem(bool bExplicitUse)
 {
-	(void)OldIndex;
-	check(InventoryList.Entries.IsValidIndex(NewIndex));
-	if (UAOInventoryItemInstance* TargetItemInstance = InventoryList.Entries[NewIndex].Instance)
+	if (!InventoryList.Entries.IsValidIndex(ActivateSlotIndex))
 	{
-		if (UAOInventoryManagerComponent* TargetInventoryManager = TargetItemInstance->FindTargetInventoryManager())
-		{
-			TargetInventoryManager->OnItemUse(InventoryList.Entries[NewIndex]);
-		}
+		SelectedItem.Reset();
+		return;
+	}
+	FAOInventoryEntry& Entry = InventoryList.Entries[ActivateSlotIndex];
+	UAOInventoryItemInstance* Item = Entry.StackCount > 0 ? Entry.Instance.Get() : nullptr;
+	if (!bExplicitUse && SelectedItem.Get() == Item)
+	{
+		return;
+	}
+	SelectedItem = Item;
+	if (Item && Item->GetQuickBarUse() == EAOQuickBarUse::Held)
+	{
+		UseHeldSlot(*this, ActivateSlotIndex, bExplicitUse);
+	}
+	else if (Item && bExplicitUse && Item->GetQuickBarUse() == EAOQuickBarUse::OnSelect)
+	{
+		TryUseItemAtSlot(ActivateSlotIndex);
 	}
 }
 
-void UAOQuickBarComponent::UnUseItemInSlot(const int32 NewIndex, const int32 OldIndex)
+bool UAOQuickBarComponent::UseHeldSlot(UAOInventoryComponent& Source, int32 SlotIndex, bool bToggle)
 {
-	(void)NewIndex;
-	check(InventoryList.Entries.IsValidIndex(OldIndex));
-	if (UAOInventoryItemInstance* TargetItemInstance = InventoryList.Entries[OldIndex].Instance)
+	APawn* Pawn = Cast<APawn>(GetOwner());
+	const FAOInventoryEntry* Entry = Source.GetInventoryEntryAtSlot(SlotIndex);
+	if (!HasAuthority() || !Pawn || Source.GetOwner() != Pawn || !Entry || !Entry->Instance || Entry->StackCount <= 0)
 	{
-		if (UAOInventoryManagerComponent* TargetInventoryManager = TargetItemInstance->FindTargetInventoryManager())
+		return false;
+	}
+	UAOInventoryItemInstance* Item = Entry->Instance;
+	if (Item->GetQuickBarUse() != EAOQuickBarUse::Held || !Item->CanUseFromInventory(*Entry, Pawn))
+	{
+		return false;
+	}
+	if (HeldSource == &Source && HeldSlot == SlotIndex && HeldItem == Item)
+	{
+		if (bToggle)
 		{
-			TargetInventoryManager->OnItemUnUse(InventoryList.Entries[OldIndex]);
+			ReleaseHeldItem();
+		}
+		return true;
+	}
+
+	ReleaseHeldItem();
+	// Releasing equipment can synchronously change a slot through an ability or feature.
+	Entry = Source.GetInventoryEntryAtSlot(SlotIndex);
+	if (HeldItem || !Entry || Entry->Instance != Item || Entry->StackCount <= 0)
+	{
+		return false;
+	}
+	HeldSource = &Source;
+	HeldSlot = SlotIndex;
+	HeldItem = Item;
+	Item->BeginHeldUse(Pawn);
+	return true;
+}
+
+bool UAOQuickBarComponent::ReserveHeldUnit(const UAOInventoryItemInstance& Expected, FAOInventoryChange& Change,
+	TSubclassOf<UAOInventoryItemDefinition> Replacement) const
+{
+	// 只核对当前源格；同一个实例可能同时出现在多个格，按实例反查会扣错堆叠。
+	UAOInventoryComponent* Source = HeldSource.Get();
+	const auto* Entry = Source ? Source->GetInventoryEntryAtSlot(HeldSlot) : nullptr;
+	if (!HasAuthority() || HeldItem != &Expected || !Entry || Entry->Instance != HeldItem)
+	{
+		return false;
+	}
+	// 建造只扣手中一件。容器装填还需要为成品留位置，由同一次库存变动核对净重和可用格。
+	return Replacement ? Change.PrepareExchange(*Entry, 1, *GetOwner(), Replacement)
+		: Change.PrepareRemoval(*Source, HeldSlot, 1);
+}
+
+void UAOQuickBarComponent::ValidateHeldSlotFrom(const UAOInventoryComponent& Source)
+{
+	if (HeldSource != &Source)
+	{
+		return;
+	}
+	const FAOInventoryEntry* Slot = Source.GetInventoryEntryAtSlot(HeldSlot);
+	if (!Slot || Slot->Instance != HeldItem || Slot->StackCount <= 0)
+	{
+		ReleaseHeldItem();
+	}
+}
+
+void UAOQuickBarComponent::ReleaseHeldItem()
+{
+	if (UAOInventoryItemInstance* Previous = HeldItem)
+	{
+		HeldItem = nullptr;
+		HeldSource.Reset();
+		HeldSlot = INDEX_NONE;
+		Previous->EndHeldUse(CastChecked<APawn>(GetOwner()));
+	}
+}
+
+void UAOQuickBarComponent::OnRep_HeldItem(UAOInventoryItemInstance* Previous)
+{
+	if (Previous != HeldItem)
+	{
+		APawn* Pawn = CastChecked<APawn>(GetOwner());
+		if (Previous)
+		{
+			Previous->EndHeldUse(Pawn);
+		}
+		if (HeldItem)
+		{
+			HeldItem->BeginHeldUse(Pawn);
 		}
 	}
 }
@@ -238,74 +319,27 @@ void UAOQuickBarComponent::GetLifetimeReplicatedProps(TArray<class FLifetimeProp
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(ThisClass, ActivateSlotIndex);
+	DOREPLIFETIME(ThisClass, HeldItem);
 	DOREPLIFETIME_CONDITION_NOTIFY(ThisClass, QuickBarViewModel, COND_None, REPNOTIFY_Always);
 }
 
 void UAOQuickBarComponent::BroadCastInventoryAddOnClient(const TArrayView<int32> AddIndices, int32 FinalSize, const TArray<FAOInventoryEntry>& TargetList)
 {
-	(void)AddIndices;
-	(void)FinalSize;
-	(void)TargetList;
-
-	if (QuickBarViewModel)
-	{
-		QuickBarViewModel->OnQuickBarListChangedDynamic.Broadcast();
-	}
+	NotifyLocalQuickBarViewModelChanged();
 }
 
 void UAOQuickBarComponent::BroadCastInventoryChangeOnClient(const TArrayView<int32> ChangedIndices, int32 FinalSize)
 {
-	(void)FinalSize;
-
-	if (QuickBarViewModel)
-	{
-		QuickBarViewModel->OnQuickBarListChangedDynamic.Broadcast();
-	}
-
-	for (int32 Index : ChangedIndices)
-	{
-		if (ActivateSlotIndex == Index)
-		{
-			UseItemInSlot(ActivateSlotIndex, ActivateSlotIndex);
-		}
-	}
+	NotifyLocalQuickBarViewModelChanged();
 }
 
 void UAOQuickBarComponent::BroadCastInventoryRemoveOnClient(const TArrayView<int32> RemovedIndices, int32 FinalSize)
 {
-	(void)RemovedIndices;
-	(void)FinalSize;
-
-	if (QuickBarViewModel)
-	{
-		QuickBarViewModel->OnQuickBarListChangedDynamic.Broadcast();
-	}
+	NotifyLocalQuickBarViewModelChanged();
 }
 
 void UAOQuickBarComponent::OnRep_QuickBarViewModel()
 {
-}
-
-void UAOQuickBarComponent::OnRep_ActivateSlotIndex(int32 LastActivateSlotIndex)
-{
-	if (LastActivateSlotIndex == ActivateSlotIndex)
-	{
-		if (InventoryList.Entries.IsValidIndex(ActivateSlotIndex))
-		{
-			UseItemInSlot(ActivateSlotIndex, ActivateSlotIndex);
-		}
-		return;
-	}
-
-	if (InventoryList.Entries.IsValidIndex(LastActivateSlotIndex))
-	{
-		UnUseItemInSlot(ActivateSlotIndex, LastActivateSlotIndex);
-	}
-
-	if (InventoryList.Entries.IsValidIndex(ActivateSlotIndex))
-	{
-		UseItemInSlot(LastActivateSlotIndex, ActivateSlotIndex);
-	}
 }
 
 void UAOQuickBarComponent::NotifyLocalQuickBarViewModelChanged() const

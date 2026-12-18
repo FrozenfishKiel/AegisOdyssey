@@ -179,6 +179,7 @@ void UAOTargetHealthBarComponent::EnsureTargetHealthBarViewModel()
 
 void UAOTargetHealthBarComponent::BindViewModelToWidget()
 {
+	// 没有本地表现时不创建视图。组件存在时先让它准备好控件，供后续交付目标数据。
 	if (HealthBarWidgetComponent == nullptr)
 	{
 		return;
@@ -188,39 +189,38 @@ void UAOTargetHealthBarComponent::BindViewModelToWidget()
 
 	if (UUserWidget* UserWidget = HealthBarWidgetComponent->GetUserWidgetObject())
 	{
-		if (UMVVMView* View = UMVVMSubsystem::GetViewFromUserWidget(UserWidget))
-		{
-			TScriptInterface<INotifyFieldValueChanged> ViewModelInterface(TargetHealthBarViewModel);
-			View->SetViewModel(TargetHealthBarViewModelName, ViewModelInterface);
-		}
-
+		// 专用血条首次显示时从控件属性读取数据源，不能再向它写一个手动命名的来源。
 		if (UAOTargetHealthBarWidget* TargetHealthBarWidget = Cast<UAOTargetHealthBarWidget>(UserWidget))
 		{
 			TargetHealthBarWidget->SetTargetHealthBarViewModel(TargetHealthBarViewModel);
+		}
+		else if (UMVVMView* View = UMVVMSubsystem::GetViewFromUserWidget(UserWidget))
+		{
+			TScriptInterface<INotifyFieldValueChanged> ViewModelInterface(TargetHealthBarViewModel);
+			View->SetViewModel(TargetHealthBarViewModelName, ViewModelInterface);
 		}
 	}
 }
 
 void UAOTargetHealthBarComponent::ClearViewModelFromWidget()
 {
+	// 只清理仍存在的控件。退出关卡时不要为了解绑再创建一个新控件。
 	if (HealthBarWidgetComponent == nullptr)
 	{
 		return;
 	}
 
-	HealthBarWidgetComponent->InitWidget();
-
 	if (UUserWidget* UserWidget = HealthBarWidgetComponent->GetUserWidgetObject())
 	{
-		if (UMVVMView* View = UMVVMSubsystem::GetViewFromUserWidget(UserWidget))
-		{
-			TScriptInterface<INotifyFieldValueChanged> EmptyViewModelInterface;
-			View->SetViewModel(TargetHealthBarViewModelName, EmptyViewModelInterface);
-		}
-
+		// 与绑定时使用同一入口，专用控件释放引用，通用控件清空配置好的手动来源。
 		if (UAOTargetHealthBarWidget* TargetHealthBarWidget = Cast<UAOTargetHealthBarWidget>(UserWidget))
 		{
 			TargetHealthBarWidget->SetTargetHealthBarViewModel(nullptr);
+		}
+		else if (UMVVMView* View = UMVVMSubsystem::GetViewFromUserWidget(UserWidget))
+		{
+			TScriptInterface<INotifyFieldValueChanged> EmptyViewModelInterface;
+			View->SetViewModel(TargetHealthBarViewModelName, EmptyViewModelInterface);
 		}
 	}
 }
